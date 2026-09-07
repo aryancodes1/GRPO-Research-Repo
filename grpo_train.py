@@ -395,23 +395,22 @@ training_args = GRPOConfig(
     learning_rate=2e-5,
     optim="paged_adamw_8bit",
     lr_scheduler_type="cosine",
-    warmup_steps=10,
+    warmup_steps=5,
     logging_steps=5,
 
-    per_device_train_batch_size=1,
-    gradient_accumulation_steps=4,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=2,
     num_generations=4,
-    max_completion_length=4096,
+    max_completion_length=2048,
     
     use_vllm=False,
     #hata diya aryan
-
-    fp16=True,
-    bf16=False,
+    fp16=False,
+    bf16= True,
     gradient_checkpointing=True,
 
     save_strategy="steps",
-    save_steps=100,
+    save_steps=50,
     save_total_limit=3,
     push_to_hub=True,
     hub_model_id=HUB_TARGET_REPO,
