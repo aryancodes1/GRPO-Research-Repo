@@ -5,13 +5,28 @@ import pandas as pd
 import torch
 from datasets import load_dataset, Dataset
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
-from peft import LoraConfig
+from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
 
 MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
 HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath"
 DATASET_ID = "zwhe99/DeepMath-103K"
 TOTAL_SAMPLES = 7000
+
+# ── Checkpoint resumption ─────────────────────────────────────────────────────
+# Set RESUME_FROM_CHECKPOINT to the Hub repo ID you're pushing to:
+#   RESUME_FROM_CHECKPOINT = "AryanK123/Llama-3.2-1B-GRPO-DeepMath"
+# OR a local checkpoint folder:
+#   RESUME_FROM_CHECKPOINT = "./llama-3.2-1b-grpo-deepmath/last-checkpoint"
+# Set to None to start a fresh training run.
+RESUME_FROM_CHECKPOINT = None
+
+# When loading from a Hub repo, the adapter is stored inside a subfolder
+# (because hub_strategy="checkpoint" pushes to subfolders, not the repo root).
+# Set this to the subfolder name on the Hub — usually "last-checkpoint".
+# Has no effect when RESUME_FROM_CHECKPOINT is None or a local path.
+HUB_CHECKPOINT_SUBFOLDER = "last-checkpoint"
+# ─────────────────────────────────────────────────────────────────────────────
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 if tokenizer.pad_token is None:
@@ -110,20 +125,49 @@ model = AutoModelForCausalLM.from_pretrained(
     device_map={"": 0}
 )
 
-peft_config = LoraConfig(
-    r=8,
-    lora_alpha=16,
-    target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
-    lora_dropout=0.05,
-    bias="none",
-    task_type="CAUSAL_LM"
-)
+# ── Load adapter or define fresh LoRA config ──────────────────────────────────
+_resume_path = None   # local path used by both PeftModel and trainer.train()
 
-#-----------------------------------------------------ARYAN
-#-----------------------------------------------------ARYAN
-#-----------------------------------------------------ARYAN
-#-----------------------------------------------------ARYAN
-#-----------------------------------------------------ARYAN
+if RESUME_FROM_CHECKPOINT is not None:
+    _is_hub = not os.path.exists(RESUME_FROM_CHECKPOINT)
+
+    if _is_hub:
+        # trainer.train(resume_from_checkpoint=...) only accepts LOCAL paths.
+        # Download the checkpoint subfolder from the Hub into the HF cache first.
+        from huggingface_hub import snapshot_download
+        print(f"Downloading checkpoint from Hub: "
+              f"{RESUME_FROM_CHECKPOINT!r}  subfolder={HUB_CHECKPOINT_SUBFOLDER!r}")
+        _cache_dir = snapshot_download(
+            repo_id=RESUME_FROM_CHECKPOINT,
+            allow_patterns=[f"{HUB_CHECKPOINT_SUBFOLDER}/**"],
+        )
+        _resume_path = os.path.join(_cache_dir, HUB_CHECKPOINT_SUBFOLDER)
+    else:
+        # Already a local path — use as-is
+        _resume_path = RESUME_FROM_CHECKPOINT
+
+    print(f"Loading adapter from local path: {_resume_path!r}")
+    # Wrap the base model with the previously saved LoRA adapter.
+    # PeftModel.from_pretrained merges the adapter weights without creating
+    # a second LoRA layer, so we pass peft_config=None to GRPOTrainer below.
+    model = PeftModel.from_pretrained(
+        model,
+        _resume_path,
+        is_trainable=True,   # keeps adapter params in training mode
+    )
+    model.print_trainable_parameters()
+    peft_config = None       # trainer must NOT wrap the model again
+else:
+    peft_config = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM"
+    )
+# ─────────────────────────────────────────────────────────────────────────────
+
 import re
 import signal
 from sympy import simplify
@@ -442,7 +486,7 @@ trainer = GRPOTrainer(
 )
 
 
-trainer.train()
+trainer.train(resume_from_checkpoint=_resume_path)
 trainer.save_model("./final-checkpoint")
 trainer.push_to_hub(commit_message="Training complete - Final GRPO Model")
 tokenizer.push_to_hub(HUB_TARGET_REPO)
