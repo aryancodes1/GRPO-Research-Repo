@@ -202,6 +202,69 @@ def check_sympy_equivalence(model_expr: str, target_expr: str, timeout: int = 1)
         signal.alarm(0)
         return False
 
+def extract_numeric_tokens(text: str) -> list:
+    """
+    Extracts all numeric and LaTeX-numeric tokens from a string.
+    Captures:
+      - \frac{a}{b}  — LaTeX fractions
+      - \sqrt{a}     — square roots
+      - \sqrt[n]{a}  — nth roots
+      - integers and decimals (including negatives)
+    Returns a deduplicated list of raw token strings.
+    """
+    patterns = [
+        r'\\frac\{[^}]*\}\{[^}]*\}',  # \frac{a}{b}
+        r'\\sqrt(?:\[\d+\])?\{[^}]*\}',  # \sqrt{a} or \sqrt[n]{a}
+        r'-?\d+\.?\d*(?:/\d+)?',          # integers, decimals, simple ratios
+    ]
+    tokens = []
+    for pat in patterns:
+        tokens.extend(re.findall(pat, text))
+    # Deduplicate while preserving order
+    seen = set()
+    unique = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            unique.append(t)
+    return unique
+
+def intermediate_value_overlap_reward(completions, baseline_trace, **kwargs):
+    """
+    Reward: Intermediate Numeric Alignment with Baseline Trace.
+
+    Extracts all numeric and LaTeX-numeric tokens from both the model's completion
+    and the reference DeepSeek-R1 baseline trace. Uses check_sympy_equivalence to
+    verify mathematical equivalence (not just string match) for each baseline token.
+
+    If the sympy-verified overlap between the two token sets is > 50%  →  reward 2.0
+    Otherwise                                                           →  reward 0.0
+
+    This rewards the model for arriving at the same intermediate mathematical values
+    as the reference solution, even if the wording and notation differ.
+    """
+    rewards = []
+    for comp, trace in zip(completions, baseline_trace):
+        trace_tokens = extract_numeric_tokens(str(trace))
+        comp_tokens  = extract_numeric_tokens(comp)
+
+        if not trace_tokens:
+            # No numeric content in baseline — skip gracefully
+            rewards.append(0.0)
+            continue
+
+        matched = 0
+        for bt in trace_tokens:
+            # Check if any completion token is sympy-equivalent to this baseline token
+            for ct in comp_tokens:
+                if bt == ct or check_sympy_equivalence(bt, ct, timeout=1):
+                    matched += 1
+                    break  # Count each baseline token at most once
+
+        overlap_ratio = matched / len(trace_tokens)
+        rewards.append(2.0 if overlap_ratio > 0.5 else 0.0)
+    return rewards
+
 def sympy_exact_match_reward(completions, target_answer, **kwargs):
     """
     Reward Function: Final Answer Equivalence
@@ -242,18 +305,15 @@ def step_by_step_accuracy(completions, **kwargs):
     """
     Reward 2: Mitigates sparse rewards.
     Checks for sequential reasoning markers and intermediate equations.
+    Searches the full completion string — not just inside <think> tags —
+    so that a model skipping the think block is still evaluated.
     """
     rewards = []
     transitions = ["therefore", "thus", "hence", "so", "since", "because", "implies", "let", "assume"]
     for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(0.0)
-            continue
-            
-        think_text = think_match.group(1).lower()
-        has_transitions = any(word in think_text for word in transitions)
-        eq_count = think_text.count("=")
+        text = comp.lower()
+        has_transitions = any(word in text for word in transitions)
+        eq_count = text.count("=")
         
         if has_transitions and eq_count >= 3:
             rewards.append(1.0)
@@ -268,21 +328,18 @@ def reasoning_completeness(completions, **kwargs):
     """
     Reward 3: Enforces rigorous case coverage and prevents premature termination.
     Checks for sufficient length and logical conclusion markers at the tail end.
+    Searches the full completion string — not just inside <think> tags —
+    so that a model skipping the think block is still evaluated.
     """
     rewards = []
     conclusion_markers = ["finally", "conclude", "in conclusion", "solution is", "answer is", "so", "we get"]
     for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(0.0)
+        text = comp.strip()
+        if len(text) < 200:
+            rewards.append(0.0)  # Too short for a real problem
             continue
             
-        think_text = think_match.group(1).strip()
-        if len(think_text) < 200:
-            rewards.append(0.0) # Too short for a real IMO problem
-            continue
-            
-        tail = think_text[-200:].lower()
+        tail = text[-200:].lower()
         if any(marker in tail for marker in conclusion_markers):
             rewards.append(1.0)
         else:
@@ -294,17 +351,13 @@ def numeric_reasoning_depth(completions, **kwargs):
     """
     Reward 4: Prioritizes deep deduction.
     Measures the density of mathematical operators to penalize text fluff.
+    Searches the full completion string — not just inside <think> tags —
+    so that a model skipping the think block is still evaluated.
     """
     rewards = []
     math_ops = {'+', '-', '*', '/', '^', '\\sqrt', '\\frac', '_{', '^{'}
     for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(0.0)
-            continue
-            
-        think_text = think_match.group(1)
-        op_count = sum(think_text.count(op) for op in math_ops)
+        op_count = sum(comp.count(op) for op in math_ops)
         
         if op_count > 30:
             rewards.append(1.0)
@@ -315,18 +368,36 @@ def numeric_reasoning_depth(completions, **kwargs):
     return rewards
 
 
-def format_compliance_strict(completions, **kwargs):
+def structural_format_penalty(completions, **kwargs):
     """
-    Reward 5: Structural gatekeeper.
-    Ensures the model adheres exactly to <think> ... </think> ... \boxed{...} format.
+    Penalty 5: Harsh structural gatekeeper (replaces format_compliance_strict + no_thinking_penalty).
+
+    Applies a -3.0 penalty if ANY of the three required structural elements are absent or mis-ordered:
+      1. The completion must START with <think>   (opening tag must lead the response)
+      2. The completion must contain </think>     (thinking block must be closed)
+      3. \\boxed{} must appear AFTER </think>     (boxed answer must follow the reasoning block)
+
+    Rewards +0.5 when all three conditions are correctly met, to provide a positive signal.
+
+    This is intentionally harsh: a model that skips any one of these elements, or places the
+    boxed answer before the closing think tag, receives a strong negative signal regardless
+    of whatever other reward it earned.
     """
     rewards = []
-    strict_pattern = re.compile(r"^<think>\n?.*?\n?</think>\n?.*\\boxed\{.*\}$", re.DOTALL)
     for comp in completions:
-        if strict_pattern.match(comp.strip()):
-            rewards.append(1.0)
+        stripped = comp.strip()
+        has_open_tag  = stripped.startswith("<think>")
+        has_close_tag = "</think>" in stripped
+
+        # \boxed{} must exist AND appear strictly after the </think> closing tag
+        close_tag_pos = stripped.find("</think>")
+        boxed_pos     = stripped.find("\\boxed{")
+        has_boxed_after_think = (boxed_pos != -1) and (close_tag_pos != -1) and (boxed_pos > close_tag_pos)
+
+        if has_open_tag and has_close_tag and has_boxed_after_think:
+            rewards.append(2)   # positive signal for correct structure
         else:
-            rewards.append(0.0)
+            rewards.append(-3.0)  # harsh penalty for any structural violation
     return rewards
 
 def answer_in_thinking_penalty(completions, **kwargs):
@@ -338,21 +409,7 @@ def answer_in_thinking_penalty(completions, **kwargs):
     for comp in completions:
         think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
         if think_match and "\\boxed{" in think_match.group(1):
-            rewards.append(-1.0) 
-        else:
-            rewards.append(0.0)
-    return rewards
-
-def no_thinking_penalty(completions, **kwargs):
-    """
-    Strongly penalizes completions that omit the <think> block entirely or 
-    generate less than 50 characters of reasoning.
-    """
-    rewards = []
-    for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match or len(think_match.group(1).strip()) < 50:
-            rewards.append(-1.5)
+            rewards.append(-1.0)
         else:
             rewards.append(0.0)
     return rewards
@@ -367,6 +424,22 @@ def extreme_length_penalty(completions, **kwargs):
         # 3500 characters acts as a heuristic threshold for a 1B model's attention span
         if len(comp) > 3500:
             rewards.append(-0.5)
+        else:
+            rewards.append(0.0)
+    return rewards
+
+def baseline_trace_length_penalty(completions, baseline_trace, **kwargs):
+    """
+    Penalizes completions that are longer than the corresponding baseline DeepSeek-R1 trace.
+    This discourages the model from generating unnecessarily verbose or rambling outputs
+    when a more concise reasoning path (the reference trace) already exists.
+
+    Applies -1.0 if len(completion) > len(baseline_trace), else 0.0.
+    """
+    rewards = []
+    for comp, trace in zip(completions, baseline_trace):
+        if len(comp) > len(str(trace)):
+            rewards.append(-1.0)
         else:
             rewards.append(0.0)
     return rewards
@@ -388,18 +461,15 @@ def unclosed_think_penalty(completions, **kwargs):
 def loop_penalty(completions, **kwargs):
     """
     Penalizes models that get stuck in a reasoning loop.
-    Detects loops by checking for excessive repetition of 15-word sequences 
-    or high duplication of lines within the <think> block.
+    Detects loops by checking for excessive repetition of 15-word sequences
+    or high duplication of lines across the full completion string.
+    Searches the full completion — not just inside <think> tags — so that
+    a model skipping the think block is still evaluated for repetition.
     """
     rewards = []
     for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(0.0)
-            continue
-            
-        text = think_match.group(1).strip().lower()
-        
+        text = comp.strip().lower()
+
         # 1. Line-based repetition check
         # Only check non-empty lines that are long enough to be meaningful
         lines = [line.strip() for line in text.split('\n') if len(line.strip()) > 10]
@@ -407,23 +477,23 @@ def loop_penalty(completions, **kwargs):
         if len(lines) > 10:
             unique_lines = set(lines)
             line_repetition_ratio = len(unique_lines) / len(lines)
-        
+
         # 2. N-gram based repetition check (15-word chunks)
         words = text.split()
         n = 15
         max_repetition_count = 0
-        
+
         if len(words) >= n:
             # Create a list of all 15-word sequences
             ngrams = [" ".join(words[i:i+n]) for i in range(len(words)-n+1)]
-            
+
             # Count frequencies
             ngram_counts = {}
             for ng in ngrams:
                 ngram_counts[ng] = ngram_counts.get(ng, 0) + 1
-                
+
             max_repetition_count = max(ngram_counts.values())
-        
+
         # Apply penalties based on thresholds
         # Trigger 1: A 15-word sequence is repeated 4 or more times
         # Trigger 2: Less than 50% of the lines are unique
@@ -431,7 +501,7 @@ def loop_penalty(completions, **kwargs):
             rewards.append(-1.5)
         else:
             rewards.append(0.0)
-            
+
     return rewards
 
 training_args = GRPOConfig(
@@ -454,32 +524,37 @@ training_args = GRPOConfig(
     gradient_checkpointing=True,
 
     save_strategy="steps",
-    save_steps=50,
+    save_steps=25,
     save_total_limit=3,
     push_to_hub=True,
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
     report_to="none",
     
-    # ADDED: Apply the specific weights to our 8 functions
-reward_weights=[2.5, 1.5, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 2.0, 1.5]
+    # Weights match the reward_funcs order below (11 functions).
+    # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
+    #  structural_format, answer_in_thinking, extreme_length,
+    #  baseline_trace_length, unclosed_think, loop_penalty,
+    #  intermediate_value_overlap]
+    reward_weights=[3.0, 0.8, 0.5, 1.0, 2.5, 1.5, 0.3, 1.5, 2.0, 1.5, 1.5]
 )
 
 trainer = GRPOTrainer(
     model=model,
     peft_config=peft_config,
-    # ADDED: Pass the 5 defined reward functions exactly in the order of the weights
+    # Reward functions in the order matching reward_weights above
     reward_funcs=[
-        sympy_exact_match_reward, 
-        step_by_step_accuracy, 
-        reasoning_completeness, 
-        numeric_reasoning_depth, 
-        format_compliance_strict,
+        sympy_exact_match_reward,
+        step_by_step_accuracy,
+        reasoning_completeness,
+        numeric_reasoning_depth,
+        structural_format_penalty,
         answer_in_thinking_penalty,
-        no_thinking_penalty,
         extreme_length_penalty,
+        baseline_trace_length_penalty,
         unclosed_think_penalty,
-        loop_penalty
+        loop_penalty,
+        intermediate_value_overlap_reward,
     ],
     args=training_args,
     train_dataset=grpo_dataset,
