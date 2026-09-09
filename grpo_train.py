@@ -18,7 +18,7 @@ TOTAL_SAMPLES = 7000
 #   RESUME_FROM_CHECKPOINT = "AryanK123/Llama-3.2-1B-GRPO-DeepMath"
 # OR a local checkpoint folder:
 #   RESUME_FROM_CHECKPOINT = "./llama-3.2-1b-grpo-deepmath/last-checkpoint"
-# Set to None to start a fresh training run.
+# Set to None to start a fresh training rue
 RESUME_FROM_CHECKPOINT = None
 
 # When loading from a Hub repo, the adapter is stored inside a subfolder
@@ -226,24 +226,68 @@ def extract_numeric_tokens(text: str) -> list:
             unique.append(t)
     return unique
 
+
+def extract_numeric_tokens_with_positions(text: str) -> list:
+    """
+    Position-aware variant of extract_numeric_tokens.
+
+    Returns a list of (token_string, relative_position) tuples, sorted by
+    character offset. relative_position = char_offset / len(text), so it
+    lives in [0.0, 1.0] regardless of text length.
+
+    Unlike extract_numeric_tokens, ALL occurrences of a token are kept
+    (no deduplication) because the same number can legitimately appear at
+    multiple different reasoning steps — we need each occurrence's position.
+    """
+    patterns = [
+        r'\\frac\{[^}]*\}\{[^}]*\}',  # \frac{a}{b}
+        r'\\sqrt(?:\[\d+\])?\{[^}]*\}',  # \sqrt{a} or \sqrt[n]{a}
+        r'-?\d+\.?\d*(?:/\d+)?',          # integers, decimals, simple ratios
+    ]
+    text_len = max(len(text), 1)
+    raw = []
+    for pat in patterns:
+        for m in re.finditer(pat, text):
+            raw.append((m.group(0), m.start() / text_len))
+    raw.sort(key=lambda x: x[1])  # sort by position ascending
+    return raw
+
 def intermediate_value_overlap_reward(completions, baseline_trace, **kwargs):
     """
-    Reward: Intermediate Numeric Alignment with Baseline Trace.
+    Reward: Intermediate Numeric Alignment with Positional Awareness.
 
-    Extracts all numeric and LaTeX-numeric tokens from both the model's completion
-    and the reference DeepSeek-R1 baseline trace. Uses check_sympy_equivalence to
-    verify mathematical equivalence (not just string match) for each baseline token.
+    Measures whether the model not only arrives at the same intermediate values as
+    the reference DeepSeek-R1 trace, but also uses them at a SIMILAR POINT in its
+    reasoning chain — i.e., the reasoning trajectories are structurally aligned.
 
-    If the sympy-verified overlap between the two token sets is > 50%  →  reward 2.0
-    Otherwise                                                           →  reward 0.0
+    ── Component 1: Value Match Score (0, 1.0, or 2.0) ──────────────────────────
+    Fraction of baseline numeric tokens that have a sympy-equivalent match anywhere
+    in the completion.
+      overlap_ratio > 0.70  →  2.0
+      overlap_ratio > 0.40  →  1.0
+      otherwise             →  0.0
 
-    This rewards the model for arriving at the same intermediate mathematical values
-    as the reference solution, even if the wording and notation differ.
+    ── Component 2: Positional Alignment Bonus (0, +0.5, or +1.0) ───────────────
+    For each matched value pair, compares their normalized character positions
+    (0.0 = start of text, 1.0 = end of text) in their respective texts.
+    Uses a GREEDY NEAREST-POSITION strategy: for each baseline token, picks the
+    completion token of equivalent value that is closest in relative position
+    (prevents double-counting and rewards trajectory order, not just co-occurrence).
+
+    per_pair_score = max(0, 1 - 2 * |pos_baseline - pos_completion|)
+      → 1.0 for identical position, 0.5 for 25% offset, 0.0 for ≥50% offset
+
+    positional_score = mean(per_pair_score) over all matched pairs
+      positional_score > 0.60  →  +1.0
+      positional_score > 0.30  →  +0.5
+      otherwise                →   0.0
+
+    Maximum possible reward: 3.0 (2.0 match + 1.0 positional)
     """
     rewards = []
     for comp, trace in zip(completions, baseline_trace):
-        trace_tokens = extract_numeric_tokens(str(trace))
-        comp_tokens  = extract_numeric_tokens(comp)
+        trace_tokens = extract_numeric_tokens_with_positions(str(trace))
+        comp_tokens  = extract_numeric_tokens_with_positions(comp)
 
         if not trace_tokens:
             # No numeric content in baseline — skip gracefully
@@ -251,15 +295,45 @@ def intermediate_value_overlap_reward(completions, baseline_trace, **kwargs):
             continue
 
         matched = 0
-        for bt in trace_tokens:
-            # Check if any completion token is sympy-equivalent to this baseline token
-            for ct in comp_tokens:
-                if bt == ct or check_sympy_equivalence(bt, ct, timeout=1):
-                    matched += 1
-                    break  # Count each baseline token at most once
+        position_deltas = []
+        # Track which completion tokens have been claimed to prevent double-counting
+        comp_claimed = [False] * len(comp_tokens)
 
+        for bt, b_pos in trace_tokens:
+            # Find all sympy-equivalent unclaimed matches in the completion
+            candidates = []
+            for ci, (ct, c_pos) in enumerate(comp_tokens):
+                if not comp_claimed[ci] and (bt == ct or check_sympy_equivalence(bt, ct, timeout=1)):
+                    candidates.append((ci, c_pos))
+
+            if candidates:
+                # Greedy: claim the completion token closest in position to the baseline token
+                best_ci, best_c_pos = min(candidates, key=lambda x: abs(x[1] - b_pos))
+                comp_claimed[best_ci] = True
+                matched += 1
+                position_deltas.append(abs(b_pos - best_c_pos))
+
+        # ── Component 1: Value match score ────────────────────────────────────
         overlap_ratio = matched / len(trace_tokens)
-        rewards.append(2.0 if overlap_ratio > 0.5 else 0.0)
+        if overlap_ratio > 0.70:
+            match_score = 2.0
+        elif overlap_ratio > 0.40:
+            match_score = 1.0
+        else:
+            match_score = 0.0
+
+        # ── Component 2: Positional alignment bonus ───────────────────────────
+        positional_bonus = 0.0
+        if position_deltas:
+            # per-pair score: 1.0 at delta=0, 0.0 at delta>=0.5 (linear decay)
+            avg_pos_score = sum(max(0.0, 1.0 - 2.0 * d) for d in position_deltas) / len(position_deltas)
+            if avg_pos_score > 0.60:
+                positional_bonus = 1.0
+            elif avg_pos_score > 0.30:
+                positional_bonus = 0.5
+
+        rewards.append(match_score + positional_bonus)
+
     return rewards
 
 def sympy_exact_match_reward(completions, target_answer, **kwargs):
@@ -600,13 +674,14 @@ training_args = GRPOConfig(
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
     report_to="none",
-    
     # Weights match the reward_funcs order below (12 functions).
     # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
     #  think_tag_start, think_content_length, boxed_outside_think,
     #  answer_in_thinking, baseline_trace_length, unclosed_think,
     #  loop_penalty, intermediate_value_overlap]
-    reward_weights=[2.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.5]
+    # NOTE: intermediate_value_overlap max output is now 3.0 (match + positional bonus),
+    # so its weight is reduced to 1.0 to keep its effective ceiling proportionate.
+    reward_weights=[2.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
 )
 
 trainer = GRPOTrainer(
