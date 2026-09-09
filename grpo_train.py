@@ -606,7 +606,7 @@ training_args = GRPOConfig(
     #  think_tag_start, think_content_length, boxed_outside_think,
     #  answer_in_thinking, baseline_trace_length, unclosed_think,
     #  loop_penalty, intermediate_value_overlap]
-    reward_weights=[3.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.5]
+    reward_weights=[2.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.5]
 )
 
 trainer = GRPOTrainer(
