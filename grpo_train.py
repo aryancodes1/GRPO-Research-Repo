@@ -147,9 +147,6 @@ if RESUME_FROM_CHECKPOINT is not None:
         _resume_path = RESUME_FROM_CHECKPOINT
 
     print(f"Loading adapter from local path: {_resume_path!r}")
-    # Wrap the base model with the previously saved LoRA adapter.
-    # PeftModel.from_pretrained merges the adapter weights without creating
-    # a second LoRA layer, so we pass peft_config=None to GRPOTrainer below.
     model = PeftModel.from_pretrained(
         model,
         _resume_path,
@@ -304,20 +301,33 @@ def sympy_exact_match_reward(completions, target_answer, **kwargs):
 def step_by_step_accuracy(completions, **kwargs):
     """
     Reward 2: Mitigates sparse rewards.
-    Checks for sequential reasoning markers and intermediate equations.
-    Searches the full completion string — not just inside <think> tags —
-    so that a model skipping the think block is still evaluated.
+    Checks for sequential reasoning markers and intermediate equations INSIDE
+    the <think> block only.
+
+    Scoping to <think> prevents the model from hacking this reward by placing
+    transition words / equations anywhere in the completion (e.g. after </think>).
+    Requires at least 2 distinct transition words (not just 1) to earn the full reward.
+
+    Reward +1.0 : >= 2 transitions AND >= 3 equations inside <think>
+    Reward +0.5 : 1 transition OR >= 1 equation inside <think>
+    Reward  0.0 : no reasoning signals found, OR no <think> block present
     """
     rewards = []
-    transitions = ["therefore", "thus", "hence", "so", "since", "because", "implies", "let", "assume"]
+    transitions = ["therefore", "thus", "hence", "since", "because", "implies", "assume", "suppose", "observe"]
     for comp in completions:
-        text = comp.lower()
-        has_transitions = any(word in text for word in transitions)
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1)
+            continue
+
+        text = think_match.group(1).lower()
+        # Count distinct transition words that are present (not just any occurrence of 1 word)
+        transition_count = sum(1 for word in transitions if word in text)
         eq_count = text.count("=")
-        
-        if has_transitions and eq_count >= 3:
+
+        if transition_count >= 2 and eq_count >= 3:
             rewards.append(1.0)
-        elif has_transitions or eq_count >= 1:
+        elif transition_count >= 1 or eq_count >= 1:
             rewards.append(0.5)
         else:
             rewards.append(0.0)
@@ -327,19 +337,35 @@ def step_by_step_accuracy(completions, **kwargs):
 def reasoning_completeness(completions, **kwargs):
     """
     Reward 3: Enforces rigorous case coverage and prevents premature termination.
-    Checks for sufficient length and logical conclusion markers at the tail end.
-    Searches the full completion string — not just inside <think> tags —
-    so that a model skipping the think block is still evaluated.
+    Checks that the TAIL of the <think> block contains a conclusion marker.
+
+    Scoping to the tail of <think> (not the full completion) prevents the model
+    from hacking this by appending boilerplate like "so we get the answer" after
+    </think> as filler text.
+
+    The think content must also be >= 200 non-whitespace chars to prevent trivially
+    short blocks from earning the reward.
+
+    Reward +1.0 : think block is substantial AND tail has a conclusion marker
+    Reward +0.5 : think block is substantial but tail has no conclusion marker
+    Reward  0.0 : no <think> block, or think content < 200 non-ws chars
     """
     rewards = []
-    conclusion_markers = ["finally", "conclude", "in conclusion", "solution is", "answer is", "so", "we get"]
+    conclusion_markers = ["finally", "conclude", "in conclusion", "solution is", "answer is", "we get", "therefore"]
     for comp in completions:
-        text = comp.strip()
-        if len(text) < 200:
-            rewards.append(0.0)  # Too short for a real problem
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1)
             continue
-            
-        tail = text[-200:].lower()
+
+        inner = think_match.group(1)
+        # Require substantial non-whitespace content in think block
+        non_ws = len(re.sub(r"\s+", "", inner))
+        if non_ws < 200:
+            rewards.append(0.0)
+            continue
+
+        tail = inner.strip()[-200:].lower()
         if any(marker in tail for marker in conclusion_markers):
             rewards.append(1.0)
         else:
@@ -350,15 +376,30 @@ def reasoning_completeness(completions, **kwargs):
 def numeric_reasoning_depth(completions, **kwargs):
     """
     Reward 4: Prioritizes deep deduction.
-    Measures the density of mathematical operators to penalize text fluff.
-    Searches the full completion string — not just inside <think> tags —
-    so that a model skipping the think block is still evaluated.
+    Measures the density of unambiguous mathematical operators INSIDE <think> only.
+
+    Scoping to <think> prevents the model from hacking this by injecting math
+    symbols outside the reasoning block (e.g. in the boxed answer area).
+
+    Note: bare '-' is intentionally excluded because it fires on English hyphens
+    and em-dashes in regular prose (e.g. "step-by-step").
+
+    Reward +1.0 : > 30 math operator occurrences inside <think>
+    Reward +0.5 : > 10 math operator occurrences inside <think>
+    Reward  0.0 : <= 10 operators, or no <think> block present
     """
     rewards = []
-    math_ops = {'+', '-', '*', '/', '^', '\\sqrt', '\\frac', '_{', '^{'}
+    # '-' deliberately excluded: too common in English prose (hyphens, dashes)
+    math_ops = {'+', '*', '/', '^', '\\sqrt', '\\frac', '_{', '^{'}
     for comp in completions:
-        op_count = sum(comp.count(op) for op in math_ops)
-        
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1)
+            continue
+
+        inner = think_match.group(1)
+        op_count = sum(inner.count(op) for op in math_ops)
+
         if op_count > 30:
             rewards.append(1.0)
         elif op_count > 10:
@@ -368,37 +409,80 @@ def numeric_reasoning_depth(completions, **kwargs):
     return rewards
 
 
-def structural_format_penalty(completions, **kwargs):
+def think_tag_start_reward(completions, **kwargs):
     """
-    Penalty 5: Harsh structural gatekeeper (replaces format_compliance_strict + no_thinking_penalty).
+    Format Check 1: Does the completion START with a <think> token?
 
-    Applies a -3.0 penalty if ANY of the three required structural elements are absent or mis-ordered:
-      1. The completion must START with <think>   (opening tag must lead the response)
-      2. The completion must contain </think>     (thinking block must be closed)
-      3. \\boxed{} must appear AFTER </think>     (boxed answer must follow the reasoning block)
+    The model must open its response with a <think> tag before any other text.
+    This is the most basic structural requirement — without it, the rest of the
+    format is meaningless.
 
-    Rewards +0.5 when all three conditions are correctly met, to provide a positive signal.
-
-    This is intentionally harsh: a model that skips any one of these elements, or places the
-    boxed answer before the closing think tag, receives a strong negative signal regardless
-    of whatever other reward it earned.
+    Reward  +1.0 : completion starts with <think>
+    Penalty -2.0 : completion does not start with <think>
     """
     rewards = []
     for comp in completions:
         stripped = comp.strip()
-        has_open_tag  = stripped.startswith("<think>")
-        has_close_tag = "</think>" in stripped
-
-        # \boxed{} must exist AND appear strictly after the </think> closing tag
-        close_tag_pos = stripped.find("</think>")
-        boxed_pos     = stripped.find("\\boxed{")
-        has_boxed_after_think = (boxed_pos != -1) and (close_tag_pos != -1) and (boxed_pos > close_tag_pos)
-
-        if has_open_tag and has_close_tag and has_boxed_after_think:
-            rewards.append(2)   # positive signal for correct structure
+        if stripped.startswith("<think>"):
+            rewards.append(1.0)
         else:
-            rewards.append(-3.0)  # harsh penalty for any structural violation
+            rewards.append(-2.0)
     return rewards
+
+
+def think_content_length_reward(completions, **kwargs):
+    """
+    Format Check 2: Is there enough content between <think> and </think>?
+
+    Extracts the text between the FIRST <think> and the FIRST </think> tags
+    and checks its length after stripping whitespace. This prevents the model
+    from hacking the reward by stuffing spaces/newlines to inflate the count.
+
+    Reward   0.0 : think-block content has >= 100 non-whitespace characters (acceptable reasoning)
+    Penalty -2.0 : think-block content has  < 100 non-whitespace characters (trivially short / empty)
+
+    If no think block is found at all, applies the -2.0 penalty.
+    """
+    rewards = []
+    for comp in completions:
+        match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if match:
+            # Strip ALL whitespace before counting to prevent padding hacks
+            content = match.group(1).strip()
+            non_ws_chars = len(re.sub(r"\s+", "", content))
+            if non_ws_chars >= 100:
+                rewards.append(0.0)
+            else:
+                rewards.append(-2.0)
+        else:
+            # No think block found — penalise
+            rewards.append(-2.0)
+    return rewards
+
+
+def boxed_outside_think_reward(completions, **kwargs):
+    """
+    Format Check 3: Is the \boxed{} answer OUTSIDE (after) the </think> tags?
+
+    Finds the position of the LAST </think> tag and checks whether \boxed{}
+    appears strictly after it. Using the LAST </think> guards against the
+    multiple-tag hack where a model places extra closing tags before the answer.
+
+    Reward  +2.0 : \boxed{} exists and appears after the final </think>
+    Penalty -1.0 : \boxed{} is missing, or does not appear after the final </think>
+    """
+    rewards = []
+    for comp in completions:
+        # Use rfind to get the position of the LAST </think> tag
+        last_close_tag_pos = comp.rfind("</think>")
+        boxed_pos = comp.find("\\boxed{")
+
+        if (boxed_pos != -1) and (last_close_tag_pos != -1) and (boxed_pos > last_close_tag_pos):
+            rewards.append(2.0)
+        else:
+            rewards.append(-1.0)
+    return rewards
+
 
 def answer_in_thinking_penalty(completions, **kwargs):
     """
@@ -410,20 +494,6 @@ def answer_in_thinking_penalty(completions, **kwargs):
         think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
         if think_match and "\\boxed{" in think_match.group(1):
             rewards.append(-1.0)
-        else:
-            rewards.append(0.0)
-    return rewards
-
-def extreme_length_penalty(completions, **kwargs):
-    """
-    Penalizes excessively long completions to mitigate reward hacking 
-    where the model loops redundant text to trigger step/depth bonuses.
-    """
-    rewards = []
-    for comp in completions:
-        # 3500 characters acts as a heuristic threshold for a 1B model's attention span
-        if len(comp) > 3500:
-            rewards.append(-0.5)
         else:
             rewards.append(0.0)
     return rewards
@@ -531,12 +601,12 @@ training_args = GRPOConfig(
     hub_strategy="checkpoint",
     report_to="none",
     
-    # Weights match the reward_funcs order below (11 functions).
+    # Weights match the reward_funcs order below (12 functions).
     # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
-    #  structural_format, answer_in_thinking, extreme_length,
-    #  baseline_trace_length, unclosed_think, loop_penalty,
-    #  intermediate_value_overlap]
-    reward_weights=[3.0, 0.8, 0.5, 1.0, 2.5, 1.5, 0.3, 1.5, 2.0, 1.5, 1.5]
+    #  think_tag_start, think_content_length, boxed_outside_think,
+    #  answer_in_thinking, baseline_trace_length, unclosed_think,
+    #  loop_penalty, intermediate_value_overlap]
+    reward_weights=[3.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.5]
 )
 
 trainer = GRPOTrainer(
@@ -548,9 +618,10 @@ trainer = GRPOTrainer(
         step_by_step_accuracy,
         reasoning_completeness,
         numeric_reasoning_depth,
-        structural_format_penalty,
+        think_tag_start_reward,          # Format Check 1: must start with <think>
+        think_content_length_reward,     # Format Check 2: think block >= 100 non-ws chars
+        boxed_outside_think_reward,      # Format Check 3: \boxed{} must be after </think>
         answer_in_thinking_penalty,
-        extreme_length_penalty,
         baseline_trace_length_penalty,
         unclosed_think_penalty,
         loop_penalty,
