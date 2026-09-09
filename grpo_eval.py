@@ -13,19 +13,20 @@ adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-02"
 # 1. Load the tokenizer
 tokenizer = AutoTokenizer.from_pretrained(base_model_id)
 
-# 2. Configure 4-bit NF4 quantization
-bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=torch.bfloat16,
-    bnb_4bit_use_double_quant=True,
-)
+# 2. Configure 4-bit NF4 quantization (commented out — uncomment to enable)
+# bnb_config = BitsAndBytesConfig(
+#     load_in_4bit=True,
+#     bnb_4bit_quant_type="nf4",
+#     bnb_4bit_compute_dtype=torch.bfloat16,
+#     bnb_4bit_use_double_quant=True,
+# )
 
-# 3. Load the base SFT model with 4-bit quantization
+# 3. Load the base SFT model in native bf16
 base_model = AutoModelForCausalLM.from_pretrained(
     base_model_id,
-    quantization_config=bnb_config,
+    torch_dtype=torch.bfloat16,
     device_map="auto",
+    # quantization_config=bnb_config,  # uncomment to enable 4-bit QLoRA
 )
 
 # 4. Apply the trained LoRA adapter

@@ -112,17 +112,18 @@ grpo_dataset = final_sample.map(
 )
 print(f"Dataset prepared with {len(grpo_dataset)} samples for GRPO.")
 
-bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=torch.bfloat16,
-    bnb_4bit_use_double_quant=True,
-)
+# bnb_config = BitsAndBytesConfig(
+#     load_in_4bit=True,
+#     bnb_4bit_quant_type="nf4",
+#     bnb_4bit_compute_dtype=torch.bfloat16,
+#     bnb_4bit_use_double_quant=True,
+# )
 
 model = AutoModelForCausalLM.from_pretrained(
     MODEL_ID,
-    quantization_config=bnb_config,
+    torch_dtype=torch.bfloat16,
     device_map={"": 0}
+    # quantization_config=bnb_config,  # uncomment to enable 4-bit QLoRA
 )
 
 # ── Load adapter or define fresh LoRA config ──────────────────────────────────
@@ -758,14 +759,13 @@ training_args = GRPOConfig(
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
     report_to="none",
-    # Weights match the reward_funcs order below (13 functions).
+    # Weights match the reward_funcs order below (12 functions).
     # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
     #  think_tag_start, think_content_length, boxed_outside_think,
     #  clean_outside_think,
     #  answer_in_thinking, baseline_trace_length, unclosed_think,
-    #  loop_penalty, intermediate_value_overlap]
-    # so its weight is reduced to 1.0 to keep its effective ceiling proportionate.
-    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
+    #  loop_penalty]
+    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5]
 )
 
 trainer = GRPOTrainer(
@@ -785,7 +785,7 @@ trainer = GRPOTrainer(
         baseline_trace_length_penalty,
         unclosed_think_penalty,
         loop_penalty,
-        intermediate_value_overlap_reward,
+        # intermediate_value_overlap_reward,  # disabled — re-enable when needed
     ],
     args=training_args,
     train_dataset=grpo_dataset,
