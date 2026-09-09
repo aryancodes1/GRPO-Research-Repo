@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import torch
 from datasets import load_dataset, Dataset
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
 
@@ -112,16 +112,12 @@ grpo_dataset = final_sample.map(
 )
 print(f"Dataset prepared with {len(grpo_dataset)} samples for GRPO.")
 
-bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=torch.float16,
-    bnb_4bit_use_double_quant=True,
-)
-
+# Load model in native bf16 — no quantization needed on A100 with a 1B model.
+# QLoRA (4-bit + LoRA) saves VRAM but adds dequantize overhead on every forward pass.
+# With sufficient VRAM, native bf16 + LoRA is both faster and more numerically stable.
 model = AutoModelForCausalLM.from_pretrained(
     MODEL_ID,
-    quantization_config=bnb_config,
+    torch_dtype=torch.bfloat16,
     device_map={"": 0}
 )
 
@@ -681,7 +677,7 @@ training_args = GRPOConfig(
     #  loop_penalty, intermediate_value_overlap]
     # NOTE: intermediate_value_overlap max output is now 3.0 (match + positional bonus),
     # so its weight is reduced to 1.0 to keep its effective ceiling proportionate.
-    reward_weights=[2.0, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
+    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
 )
 
 trainer = GRPOTrainer(
