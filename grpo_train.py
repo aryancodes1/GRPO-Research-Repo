@@ -508,7 +508,7 @@ def think_content_length_reward(completions, **kwargs):
     and checks its length after stripping whitespace. This prevents the model
     from hacking the reward by stuffing spaces/newlines to inflate the count.
 
-    Reward   0.0 : think-block content has >= 100 non-whitespace characters (acceptable reasoning)
+    Reward   1.0 : think-block content has >= 100 non-whitespace characters (acceptable reasoning)
     Penalty -2.0 : think-block content has  < 100 non-whitespace characters (trivially short / empty)
 
     If no think block is found at all, applies the -2.0 penalty.
@@ -521,7 +521,7 @@ def think_content_length_reward(completions, **kwargs):
             content = match.group(1).strip()
             non_ws_chars = len(re.sub(r"\s+", "", content))
             if non_ws_chars >= 100:
-                rewards.append(0.0)
+                rewards.append(1.0)
             else:
                 rewards.append(-2.0)
         else:
@@ -551,6 +551,69 @@ def boxed_outside_think_reward(completions, **kwargs):
             rewards.append(2.0)
         else:
             rewards.append(-1.0)
+    return rewards
+
+
+def clean_outside_think_reward(completions, **kwargs):
+    """
+    Format Check 4: Is the text OUTSIDE <think>...</think> clean?
+
+    The ideal completion looks like:
+        <think> ... all reasoning ... </think>\boxed{answer}
+
+    NOTHING except the \boxed{} answer should appear outside the think block.
+    Any extra prose ("Therefore...", "The answer is...", filler sentences, etc.)
+    means the model is leaking reasoning outside the designated zone.
+
+    Method:
+      1. Find the LAST </think> tag (rfind — consistent with FC3 to close the
+         find-vs-rfind exploit where a model inserts an early fake </think>
+         with filler between two closing tags, keeping chars under 50)
+      2. Collect: everything BEFORE <think> + everything AFTER the LAST </think>
+      3. Strip all \boxed{...} occurrences (expected and allowed)
+      4. Strip stray <think>/<think> tag strings (structural tokens, not content)
+      5. Count remaining non-whitespace characters
+
+    Reward  +1.0 : <= 50 non-ws chars outside after cleanup
+                   (clean format — only the boxed answer lives outside think)
+    Penalty -2.0 : >  50 non-ws chars outside after cleanup
+                   (model is writing reasoning / filler outside think tags)
+    Penalty -1.0 : no </think> tag found (structure too broken to evaluate)
+    """
+    rewards = []
+    for comp in completions:
+        think_start    = comp.find("<think>")
+        # Use rfind (LAST </think>) — consistent with FC3, closes the
+        # early-fake-tag exploit
+        last_think_end = comp.rfind("</think>")
+
+        if last_think_end == -1:
+            # No closing tag — can't determine outside content
+            rewards.append(-1.0)
+            continue
+
+        # Text before the FIRST <think> (should be empty ideally)
+        before_think = comp[:think_start] if think_start != -1 else ""
+        # Text after the LAST </think>
+        after_think  = comp[last_think_end + len("</think>"):]
+        outside_text = before_think + after_think
+
+        # Strip \boxed{...} — the boxed answer is expected and allowed
+        outside_cleaned = re.sub(
+            r'\\boxed\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}',
+            "",
+            outside_text
+        )
+        # Strip stray <think> / </think> tag strings — structural tokens,
+        # not reasoning content; must not count toward the char limit
+        outside_cleaned = re.sub(r'</?think>', "", outside_cleaned)
+
+        remaining_non_ws = len(re.sub(r"\s+", "", outside_cleaned))
+
+        if remaining_non_ws <= 50:
+            rewards.append(1.0)
+        else:
+            rewards.append(-2.0)
     return rewards
 
 
@@ -670,14 +733,15 @@ training_args = GRPOConfig(
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
     report_to="none",
-    # Weights match the reward_funcs order below (12 functions).
+    # Weights match the reward_funcs order below (13 functions).
     # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
     #  think_tag_start, think_content_length, boxed_outside_think,
+    #  clean_outside_think,
     #  answer_in_thinking, baseline_trace_length, unclosed_think,
     #  loop_penalty, intermediate_value_overlap]
     # NOTE: intermediate_value_overlap max output is now 3.0 (match + positional bonus),
     # so its weight is reduced to 1.0 to keep its effective ceiling proportionate.
-    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
+    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5, 1.0]
 )
 
 trainer = GRPOTrainer(
@@ -692,6 +756,7 @@ trainer = GRPOTrainer(
         think_tag_start_reward,          # Format Check 1: must start with <think>
         think_content_length_reward,     # Format Check 2: think block >= 100 non-ws chars
         boxed_outside_think_reward,      # Format Check 3: \boxed{} must be after </think>
+        clean_outside_think_reward,      # Format Check 4: nothing but \boxed{} outside think
         answer_in_thinking_penalty,
         baseline_trace_length_penalty,
         unclosed_think_penalty,
