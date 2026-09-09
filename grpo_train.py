@@ -9,7 +9,7 @@ from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
 
 MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
-HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath"
+HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-04"
 DATASET_ID = "zwhe99/DeepMath-103K"
 TOTAL_SAMPLES = 7000
 
@@ -633,15 +633,23 @@ def answer_in_thinking_penalty(completions, **kwargs):
 
 def baseline_trace_length_penalty(completions, baseline_trace, **kwargs):
     """
-    Penalizes completions that are longer than the corresponding baseline DeepSeek-R1 trace.
-    This discourages the model from generating unnecessarily verbose or rambling outputs
-    when a more concise reasoning path (the reference trace) already exists.
+    Penalizes completions whose <think> block is longer than the reference
+    DeepSeek-R1 baseline trace. Scoped to think-block content only so that
+    text outside <think> (e.g. the \boxed{} line) does not inflate the count.
 
-    Applies -1.0 if len(completion) > len(baseline_trace), else 0.0.
+    Penalty -1.0 : think-block length > baseline trace length
+    Reward   0.0 : think-block length <= baseline trace length
+    Penalty -1.0 : no complete <think>...</think> block found
     """
     rewards = []
     for comp, trace in zip(completions, baseline_trace):
-        if len(comp) > len(str(trace)):
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1.0)
+            continue
+
+        think_content = think_match.group(1)
+        if len(think_content) > len(str(trace)):
             rewards.append(-1.0)
         else:
             rewards.append(0.0)
@@ -649,32 +657,50 @@ def baseline_trace_length_penalty(completions, baseline_trace, **kwargs):
 
 def unclosed_think_penalty(completions, **kwargs):
     """
-    Penalizes the model heavily if it opens a <think> tag but fails to close it.
-    This trains the policy to manage its token budget and actually arrive at a conclusion.
+    Penalizes the model if it opens a <think> tag but fails to close it.
+    This trains the policy to manage its token budget and arrive at a conclusion.
+
+    Scoped to think-tag structure only — no full-text search.
+
+    Penalty -2.0 : <think> exists but </think> is missing (unclosed block)
+    Penalty -1.0 : no <think> tag at all (no reasoning block started)
+    Reward   0.0 : complete <think>...</think> block found
     """
     rewards = []
     for comp in completions:
-        # If it starts thinking but never stops, penalize it
-        if "<think>" in comp and "</think>" not in comp:
-            rewards.append(-2.0)
+        has_open  = "<think>"  in comp
+        has_close = "</think>" in comp
+
+        if has_open and not has_close:
+            rewards.append(-2.0)  # opened but never closed
+        elif not has_open:
+            rewards.append(-1.0)  # no think block at all
         else:
-            rewards.append(0.0)
+            rewards.append(0.0)   # properly closed
     return rewards
 
 def loop_penalty(completions, **kwargs):
     """
-    Penalizes models that get stuck in a reasoning loop.
-    Detects loops by checking for excessive repetition of 15-word sequences
-    or high duplication of lines across the full completion string.
-    Searches the full completion — not just inside <think> tags — so that
-    a model skipping the think block is still evaluated for repetition.
+    Penalizes models that get stuck in a reasoning loop INSIDE the <think> block.
+    Scoped to think-block content only — the model should not be penalised for
+    repeating its \boxed{} answer, section headers, or any text outside think.
+
+    Returns -1.0 if no complete <think>...</think> block is found.
+
+    Detects loops via two signals:
+      1. Line repetition: < 50% unique lines among lines longer than 10 chars
+      2. N-gram repetition: any 15-word sequence repeats 4+ times
     """
     rewards = []
     for comp in completions:
-        text = comp.strip().lower()
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1.0)
+            continue
+
+        text = think_match.group(1).strip().lower()
 
         # 1. Line-based repetition check
-        # Only check non-empty lines that are long enough to be meaningful
         lines = [line.strip() for line in text.split('\n') if len(line.strip()) > 10]
         line_repetition_ratio = 1.0
         if len(lines) > 10:
@@ -687,19 +713,14 @@ def loop_penalty(completions, **kwargs):
         max_repetition_count = 0
 
         if len(words) >= n:
-            # Create a list of all 15-word sequences
             ngrams = [" ".join(words[i:i+n]) for i in range(len(words)-n+1)]
-
-            # Count frequencies
             ngram_counts = {}
             for ng in ngrams:
                 ngram_counts[ng] = ngram_counts.get(ng, 0) + 1
-
             max_repetition_count = max(ngram_counts.values())
 
-        # Apply penalties based on thresholds
-        # Trigger 1: A 15-word sequence is repeated 4 or more times
-        # Trigger 2: Less than 50% of the lines are unique
+        # Trigger 1: A 15-word sequence is repeated 4+ times
+        # Trigger 2: Less than 50% of lines are unique
         if max_repetition_count > 3 or (len(lines) > 10 and line_repetition_ratio < 0.5):
             rewards.append(-1.5)
         else:
