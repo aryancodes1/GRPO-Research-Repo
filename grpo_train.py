@@ -621,7 +621,7 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     and computes the average cosine similarity across all blocks.
 
     Reward assignment:
-      - If \\boxed{} answer is CORRECT: reward = avg_similarity
+      - If \\boxed{} answer is CORRECT: reward =  if (avg_similarity > 0.5) give reward +sim  else -(1-sim)
       - If \\boxed{} answer is WRONG:   reward = -1.0
       - If no <think> block present:   reward = -1.0
     """
@@ -692,7 +692,10 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
                 )
 
         if is_correct:
-            rewards.append(sim)
+            if(sim >= 0.5):
+                rewards.append(sim)
+            else:
+                rewards.append(-(1-sim))
         else:
             rewards.append(-1.0)
 
