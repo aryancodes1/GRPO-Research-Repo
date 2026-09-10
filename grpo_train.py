@@ -7,11 +7,17 @@ from datasets import load_dataset, Dataset
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
+from sentence_transformers import SentenceTransformer
 
 MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
 HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-04"
 DATASET_ID = "zwhe99/DeepMath-103K"
 TOTAL_SAMPLES = 7000
+# ── Encoder model for semantic similarity reward ──────────────────────────────
+# Loaded once globally to avoid re-loading on every reward call.
+_similarity_encoder = SentenceTransformer("all-MiniLM-L6-v2")
+_similarity_encoder.max_seq_length = 512
+_similarity_encoder.eval()
 
 # ── Checkpoint resumption ─────────────────────────────────────────────────────
 # Set RESUME_FROM_CHECKPOINT to the Hub repo ID you're pushing to:
@@ -192,8 +198,6 @@ def check_sympy_equivalence(model_expr: str, target_expr: str, timeout: int = 1)
     except (TimeoutException, LaTeXParsingError, Exception):
         signal.alarm(0)
         return False
-
-
 
 def sympy_exact_match_reward(completions, target_answer, **kwargs):
     """
@@ -591,6 +595,110 @@ def loop_penalty(completions, **kwargs):
 
     return rewards
 
+
+def _chunk_text(text: str, num_chunks: int = 3) -> list:
+    """Splits text into num_chunks roughly equal proportional segments (head, middle, tail)."""
+    text = text.strip()
+    if not text:
+        return [""] * num_chunks
+    n = len(text)
+    chunk_size = max(1, n // num_chunks)
+    chunks = []
+    for i in range(num_chunks):
+        start = i * chunk_size
+        end = (i + 1) * chunk_size if i < num_chunks - 1 else n
+        chunks.append(text[start:end].strip())
+    return chunks
+
+
+def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwargs):
+    """
+    Reward: Chunked Semantic Similarity between completion reasoning and baseline trace.
+
+    Splits both the completion's <think> block and the DeepSeek-R1 baseline trace into 
+    3 proportional segments (head / setup, middle / manipulation, tail / conclusion),
+    encodes each corresponding chunk pair with all-MiniLM-L6-v2 (max_seq_length=512),
+    and computes the average cosine similarity across all blocks.
+
+    Reward assignment:
+      - If \\boxed{} answer is CORRECT: reward = 1.0 + avg_similarity
+      - If \\boxed{} answer is WRONG:   reward = -1.0
+      - If no <think> block present:   reward = -1.0
+    """
+    rewards = []
+    num_chunks = 3
+
+    # ── Collect all corresponding chunk pairs across samples ──────────────
+    all_think_chunks = []
+    all_trace_chunks = []
+    sample_indices = []
+
+    for i, (comp, trace) in enumerate(zip(completions, baseline_trace)):
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if think_match:
+            t_chunks = _chunk_text(think_match.group(1), num_chunks=num_chunks)
+            b_chunks = _chunk_text(str(trace), num_chunks=num_chunks)
+            all_think_chunks.extend(t_chunks)
+            all_trace_chunks.extend(b_chunks)
+            sample_indices.append(i)
+
+    # ── Batch encode all chunks in a single pass ──────────────────────────
+    avg_similarities = {}
+    if all_think_chunks:
+        with torch.no_grad():
+            think_emb = _similarity_encoder.encode(
+                all_think_chunks, convert_to_tensor=True, show_progress_bar=False
+            )
+            trace_emb = _similarity_encoder.encode(
+                all_trace_chunks, convert_to_tensor=True, show_progress_bar=False
+            )
+            chunk_sims = torch.nn.functional.cosine_similarity(think_emb, trace_emb, dim=1)
+
+        # Reshape to [num_valid_samples, num_chunks] and calculate mean per sample
+        chunk_sims = chunk_sims.view(-1, num_chunks)
+        mean_sims = chunk_sims.mean(dim=1).tolist()
+
+        for idx, mean_sim in zip(sample_indices, mean_sims):
+            avg_similarities[idx] = mean_sim
+
+    # ── Assign rewards with answer-correctness gating ────────────────────
+    for i, (comp, target) in enumerate(zip(completions, target_answer)):
+        if i not in avg_similarities:
+            rewards.append(-1.0)
+            continue
+
+        sim = avg_similarities[i]
+
+        # Extract model answer from \boxed{}
+        matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", comp)
+        model_extracted = matches[-1].strip() if matches else ""
+
+        # Extract target answer (strip \boxed{} wrapper if present)
+        target_clean = str(target).strip()
+        target_matches = re.findall(
+            r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", target_clean
+        )
+        if target_matches:
+            target_clean = target_matches[-1].strip()
+
+        # Check correctness: exact string match → sympy equivalence fallback
+        is_correct = False
+        if model_extracted:
+            if model_extracted == target_clean:
+                is_correct = True
+            else:
+                is_correct = check_sympy_equivalence(
+                    model_extracted, target_clean, timeout=1
+                )
+
+        if is_correct:
+            rewards.append(1.0 + sim)
+        else:
+            rewards.append(-1.0)
+
+    return rewards
+
+
 training_args = GRPOConfig(
     output_dir="./llama-3.2-1b-grpo-deepmath",
     learning_rate=2e-5,
@@ -617,13 +725,13 @@ training_args = GRPOConfig(
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
     report_to="none",
-    # Weights match the reward_funcs order below (12 functions).
+    # Weights match the reward_funcs order below (13 functions).
     # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
     #  think_tag_start, think_content_length, boxed_outside_think,
     #  clean_outside_think,
     #  answer_in_thinking, baseline_trace_length, unclosed_think,
-    #  loop_penalty]
-    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5]
+    #  loop_penalty, semantic_similarity]
+    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5, 2.5]
 )
 
 trainer = GRPOTrainer(
@@ -643,6 +751,7 @@ trainer = GRPOTrainer(
         baseline_trace_length_penalty,
         unclosed_think_penalty,
         loop_penalty,
+        semantic_similarity_reward,     # Semantic similarity gated on correctness
     ],
     args=training_args,
     train_dataset=grpo_dataset,

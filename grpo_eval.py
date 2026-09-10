@@ -8,7 +8,7 @@ from peft import PeftModel
 
 # Model repositories
 base_model_id = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
-adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-02"
+adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-04"
 
 # 1. Load the tokenizer
 tokenizer = AutoTokenizer.from_pretrained(base_model_id)
