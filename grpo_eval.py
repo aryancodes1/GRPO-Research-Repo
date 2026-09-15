@@ -20,7 +20,6 @@ tokenizer = AutoTokenizer.from_pretrained(base_model_id)
 #     bnb_4bit_compute_dtype=torch.bfloat16,
 #     bnb_4bit_use_double_quant=True,
 # )
-
 # 3. Load the base SFT model in native bf16
 base_model = AutoModelForCausalLM.from_pretrained(
     base_model_id,

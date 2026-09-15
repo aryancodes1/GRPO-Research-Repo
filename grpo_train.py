@@ -734,10 +734,10 @@ class RewardDumpCallback(TrainerCallback):
 training_args = GRPOConfig(
     output_dir="./llama-3.2-1b-grpo-deepmath",
 
-    learning_rate=1e-6,
+    learning_rate=2e-5,
     optim="paged_adamw_8bit",
     lr_scheduler_type="cosine",
-    warmup_steps=5,
+    warmup_steps=20,
     logging_steps=5,
 
     per_device_train_batch_size=4,
