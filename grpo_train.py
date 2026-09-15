@@ -10,7 +10,7 @@ from trl import GRPOConfig, GRPOTrainer
 from sentence_transformers import SentenceTransformer
 
 MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
-HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-04"
+HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-06"
 DATASET_ID = "zwhe99/DeepMath-103K"
 TOTAL_SAMPLES = 7000
 # ── Encoder model for semantic similarity reward ──────────────────────────────
@@ -129,7 +129,6 @@ model = AutoModelForCausalLM.from_pretrained(
     MODEL_ID,
     torch_dtype=torch.bfloat16,
     device_map={"": 0}
-    # quantization_config=bnb_config,  # uncomment to enable 4-bit QLoRA
 )
 
 # ── Load adapter or define fresh LoRA config ──────────────────────────────────
@@ -704,7 +703,8 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
 
 training_args = GRPOConfig(
     output_dir="./llama-3.2-1b-grpo-deepmath",
-    learning_rate=2e-5,
+
+    learning_rate=1e-6,
     optim="paged_adamw_8bit",
     lr_scheduler_type="cosine",
     warmup_steps=5,
@@ -713,28 +713,35 @@ training_args = GRPOConfig(
     per_device_train_batch_size=4,
     gradient_accumulation_steps=2,
     num_generations=4,
+
     max_completion_length=2048,
-    
-    use_vllm=False,
-    #hata diya aryan
-    fp16= False,
-    bf16= True,
+
+    # ───────────── vLLM ─────────────
+    use_vllm=True,
+    vllm_mode="colocate",
+    vllm_gpu_memory_utilization=0.5,
+    vllm_max_model_length=4096,
+    # ─────────────────────────────────
+
+    fp16=False,
+    bf16=True,
     gradient_checkpointing=True,
 
     save_strategy="steps",
     save_steps=25,
     save_total_limit=3,
+
     push_to_hub=True,
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
+
     report_to="none",
-    # Weights match the reward_funcs order below (13 functions).
-    # [sympy_exact, step_by_step, reasoning_completeness, numeric_depth,
-    #  think_tag_start, think_content_length, boxed_outside_think,
-    #  clean_outside_think,
-    #  answer_in_thinking, baseline_trace_length, unclosed_think,
-    #  loop_penalty, semantic_similarity]
-    reward_weights=[2.5, 0.8, 0.5, 1.0, 2.0, 1.5, 2.0, 2.0, 1.5, 1.5, 2.0, 1.5, 2.5]
+
+    reward_weights=[
+        2.5, 0.8, 0.5, 1.0,
+        2.0, 1.5, 2.0, 2.0,
+        1.5, 1.5, 2.0, 1.5, 2.5
+    ]
 )
 
 trainer = GRPOTrainer(
@@ -765,5 +772,3 @@ trainer.train(resume_from_checkpoint=_resume_path)
 trainer.save_model("./final-checkpoint")
 trainer.push_to_hub(commit_message="Training complete - Final GRPO Model")
 tokenizer.push_to_hub(HUB_TARGET_REPO)
- 
- 
