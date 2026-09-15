@@ -1,10 +1,11 @@
 import os
 import re
+import json
 import numpy as np
 import pandas as pd
 import torch
 from datasets import load_dataset, Dataset
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, TrainerCallback
 from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
 from sentence_transformers import SentenceTransformer
@@ -13,6 +14,16 @@ MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
 HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-06"
 DATASET_ID = "zwhe99/DeepMath-103K"
 TOTAL_SAMPLES = 7000
+
+# ── Logging backend ────────────────────────────────────────────────────────
+# "tensorboard" needs no API key/internet and works fine on Kaggle.
+# Switch to "wandb" if you'd rather have a hosted live dashboard —
+# just set LOGGING_BACKEND = "wandb" and make sure WANDB_API_KEY is set
+# (e.g. via kaggle_secrets) before trainer.train() is called.
+LOGGING_BACKEND = "tensorboard"
+LOGGING_DIR = "./logs"
+REWARD_LOG_PATH = "./reward_log.jsonl"
+
 # ── Encoder model for semantic similarity reward ──────────────────────────────
 # Loaded once globally to avoid re-loading on every reward call.
 _similarity_encoder = SentenceTransformer("all-MiniLM-L6-v2")
@@ -25,7 +36,7 @@ _similarity_encoder.eval()
 # OR a local checkpoint folder:
 #   RESUME_FROM_CHECKPOINT = "./llama-3.2-1b-grpo-deepmath/last-checkpoint"
 # Set to None to start a fresh training rue
-RESUME_FROM_CHECKPOINT = None
+RESUME_FROM_CHECKPOINT = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-06"
 
 # When loading from a Hub repo, the adapter is stored inside a subfolder
 # (because hub_strategy="checkpoint" pushes to subfolders, not the repo root).
@@ -701,6 +712,25 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     return rewards
 
 
+# ── Reward logging callback ────────────────────────────────────────────────
+# TRL's GRPOTrainer already computes rewards/{func_name}/mean and
+# rewards/{func_name}/std for every function in reward_funcs, plus
+# `reward`, `reward_std`, and completions/mean_length — but only if those
+# get routed to report_to. This callback additionally dumps every logged
+# metric (whatever backend is active) to a local JSONL file each
+# logging_steps interval, so you have a durable, backend-independent record
+# even if the Kaggle session drops or wandb disconnects mid-run.
+class RewardDumpCallback(TrainerCallback):
+    def __init__(self, path=REWARD_LOG_PATH):
+        self.path = path
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs and any(k.startswith("rewards/") or k == "reward" for k in logs):
+            record = {"step": state.global_step, **logs}
+            with open(self.path, "a") as f:
+                f.write(json.dumps(record) + "\n")
+
+
 training_args = GRPOConfig(
     output_dir="./llama-3.2-1b-grpo-deepmath",
 
@@ -735,7 +765,15 @@ training_args = GRPOConfig(
     hub_model_id=HUB_TARGET_REPO,
     hub_strategy="checkpoint",
 
-    report_to="none",
+    # ───────────── Reward / completion logging ─────────────
+    # This is the key change: report_to must point at a real backend for
+    # TRL to emit rewards/{func_name}/mean|std, reward, reward_std, and
+    # completions/mean_length at all. "none" (the original setting)
+    # silently drops all of it.
+    report_to=LOGGING_BACKEND,
+    log_completions=True,      # periodically logs sample completions + their reward breakdown
+    num_completions_to_print=4,
+    # ──────────────────────────────────────────────────────
 
     reward_weights=[
         2.5, 0.8, 0.5, 1.0,
@@ -767,8 +805,15 @@ trainer = GRPOTrainer(
     train_dataset=grpo_dataset,
 )
 
+trainer.add_callback(RewardDumpCallback())
 
 trainer.train(resume_from_checkpoint=_resume_path)
 trainer.save_model("./final-checkpoint")
 trainer.push_to_hub(commit_message="Training complete - Final GRPO Model")
 tokenizer.push_to_hub(HUB_TARGET_REPO)
+
+# ── After training: quick way to reload and plot the JSONL reward log ──────
+# import pandas as pd
+# df = pd.DataFrame([json.loads(l) for l in open(REWARD_LOG_PATH)])
+# reward_cols = [c for c in df.columns if c.startswith("rewards/") and c.endswith("/mean")]
+# df.plot(x="step", y=["reward"] + reward_cols, subplots=True, figsize=(10, 3*len(reward_cols)))
