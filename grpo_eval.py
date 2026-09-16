@@ -36,12 +36,14 @@ model.eval()
 dataset = load_dataset("openai/gsm8k", "main", split="test")
 sample_dataset = dataset.shuffle(seed=42).select(range(100))
 
+
 # 6. Extraction Helper Functions
 def extract_model_answer(text):
     matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", text)
     if matches:
         return matches[-1].strip()
     return None
+
 
 def parse_gsm8k_solution(full_answer):
     if "#### " in full_answer:
@@ -50,6 +52,7 @@ def parse_gsm8k_solution(full_answer):
         answer = parts[-1].replace(",", "").strip()
         return solution, answer
     return full_answer.strip(), None
+
 
 # 7. CSV File Setup
 csv_filename = "gsm8k_grpo_evaluation_results.csv"
@@ -62,7 +65,7 @@ fieldnames = [
     "our_solution",
     "correct_or_not",
     "attempts_used",
-    "all_attempts_answers"
+    "all_attempts_answers",
 ]
 
 csv_file = open(csv_filename, mode="w", newline="", encoding="utf-8")
@@ -76,7 +79,9 @@ total_predictions = len(sample_dataset)
 failed_extractions = 0
 MAX_ATTEMPTS = 3
 
-print(f"Starting GRPO model evaluation on {total_predictions} questions (max {MAX_ATTEMPTS} attempts per question)...\n")
+print(
+    f"Starting GRPO model evaluation on {total_predictions} questions (max {MAX_ATTEMPTS} attempts per question)...\n"
+)
 
 for idx, item in enumerate(sample_dataset, start=1):
     question = item["question"]
@@ -89,9 +94,9 @@ for idx, item in enumerate(sample_dataset, start=1):
                 "You are a mathematical reasoning assistant. First, think through your steps "
                 "carefully between <think> and </think> tags. Then, provide your final response "
                 "and enclose the final answer inside \\boxed{}."
-            )
+            ),
         },
-        {"role": "user", "content": question}
+        {"role": "user", "content": question},
     ]
 
     inputs = tokenizer.apply_chat_template(
@@ -99,7 +104,7 @@ for idx, item in enumerate(sample_dataset, start=1):
         tokenize=True,
         add_generation_prompt=True,
         return_tensors="pt",
-        return_dict=True
+        return_dict=True,
     ).to(model.device)
 
     is_correct = False
@@ -117,10 +122,12 @@ for idx, item in enumerate(sample_dataset, start=1):
                 max_new_tokens=2048,
                 temperature=0.7,
                 do_sample=True,
-                pad_token_id=tokenizer.eos_token_id
+                pad_token_id=tokenizer.eos_token_id,
             )
 
-        last_solution = tokenizer.decode(outputs[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        last_solution = tokenizer.decode(
+            outputs[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True
+        )
         last_answer = extract_model_answer(last_solution)
         attempt_answers.append(str(last_answer))
 
@@ -135,19 +142,23 @@ for idx, item in enumerate(sample_dataset, start=1):
         failed_extractions += 1
 
     verdict = f"CORRECT (Attempt {attempts_used})" if is_correct else "INCORRECT"
-    print(f"[{idx}/{total_predictions}] Real: {actual_answer} | Final: {last_answer} | Tries: {attempt_answers} | Verdict: {verdict}")
+    print(
+        f"[{idx}/{total_predictions}] Real: {actual_answer} | Final: {last_answer} | Tries: {attempt_answers} | Verdict: {verdict}"
+    )
 
-    writer.writerow({
-        "question_number": idx,
-        "question": question,
-        "actual_answer": actual_answer,
-        "actual_solution": actual_solution,
-        "our_answer": last_answer if last_answer is not None else "N/A",
-        "our_solution": last_solution,
-        "correct_or_not": is_correct,
-        "attempts_used": attempts_used,
-        "all_attempts_answers": " | ".join(attempt_answers)
-    })
+    writer.writerow(
+        {
+            "question_number": idx,
+            "question": question,
+            "actual_answer": actual_answer,
+            "actual_solution": actual_solution,
+            "our_answer": last_answer if last_answer is not None else "N/A",
+            "our_solution": last_solution,
+            "correct_or_not": is_correct,
+            "attempts_used": attempts_used,
+            "all_attempts_answers": " | ".join(attempt_answers),
+        }
+    )
     csv_file.flush()
 
 csv_file.close()
