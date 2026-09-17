@@ -385,8 +385,8 @@ def think_content_length_reward(completions, **kwargs):
     and checks its length after stripping whitespace. This prevents the model
     from hacking the reward by stuffing spaces/newlines to inflate the count.
 
-    Reward   1.0 : think-block content has >= 100 non-whitespace characters (acceptable reasoning)
-    Penalty -2.0 : think-block content has  < 100 non-whitespace characters (trivially short / empty)
+    Reward   1.0 : think-block content has >= 300 non-whitespace characters (acceptable reasoning)
+    Penalty -2.0 : think-block content has  < 300 non-whitespace characters (trivially short / empty)
 
     If no think block is found at all, applies the -2.0 penalty.
     """
@@ -397,7 +397,7 @@ def think_content_length_reward(completions, **kwargs):
             # Strip ALL whitespace before counting to prevent padding hacks
             content = match.group(1).strip()
             non_ws_chars = len(re.sub(r"\s+", "", content))
-            if non_ws_chars >= 100:
+            if non_ws_chars >= 300:
                 rewards.append(1.0)
             else:
                 rewards.append(-2.0)
@@ -677,7 +677,7 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
             rewards.append(-1.0)
             continue
 
-        sim = avg_similarities[i]
+        sim = max(0.0, avg_similarities[i])  
 
         # Extract model answer from \boxed{}
         matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", comp)
