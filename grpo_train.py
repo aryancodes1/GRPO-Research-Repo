@@ -55,12 +55,19 @@ raw_dataset = load_dataset(DATASET_ID, split="train")
 
 metadata_df = pd.DataFrame({
     "idx": np.arange(len(raw_dataset)),
-    "strata": np.round(raw_dataset["difficulty"]).astype(int)
+    "topic": raw_dataset["topic"],
+    "difficulty_bucket": np.round(raw_dataset["difficulty"]).astype(int)
 })
+metadata_df["strata"] = (
+    metadata_df["topic"].astype(str) + "_" + metadata_df["difficulty_bucket"].astype(str)
+)
 
 BUFFER_SAMPLES = int(TOTAL_SAMPLES * 1.22)
 total_available = len(metadata_df)
 strata_counts = metadata_df["strata"].value_counts()
+
+print(f"Stratifying over {len(strata_counts)} (topic x difficulty) cells "
+      f"across {metadata_df['topic'].nunique()} topics.")
 
 sampled_indices = []
 for strata_val, count in strata_counts.items():
@@ -712,6 +719,140 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     return rewards
 
 
+# ── Equation extraction helpers ───────────────────────────────────────────────
+
+# Matches LaTeX equations of the form  LHS = RHS  where neither side is empty.
+# Covers bare math, \frac, \sqrt, \sum, \int etc. by capturing everything up to
+# the next newline / end-of-block, then splitting on the FIRST '='.
+# We deliberately exclude inequality operators (≠ ≤ ≥ < >) to only grade strict
+# equality statements that SymPy can verify via simplify(LHS - RHS) == 0.
+_EQ_PATTERN = re.compile(
+    r"(?<![<>!])=(?![=>])",   # a bare '=' that is NOT part of !=, ==, <=, >=
+)
+
+def _extract_equations(text: str) -> list[str]:
+    """
+    Extract candidate 'LHS = RHS' equations from a block of LaTeX/mixed text.
+
+    Strategy:
+      1. Split on newlines to get individual lines.
+      2. For each line, find the FIRST bare '=' (ignoring !=, ==, <=, >=).
+      3. Treat everything before that '=' as LHS and everything after as RHS.
+      4. Return (lhs, rhs) string pairs where both sides are non-empty after stripping.
+    """
+    equations = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Find position of first bare '='
+        match = _EQ_PATTERN.search(line)
+        if match is None:
+            continue
+        lhs = line[:match.start()].strip()
+        rhs = line[match.end():].strip()
+        # Discard degenerate or empty sides
+        if lhs and rhs:
+            equations.append((lhs, rhs))
+    return equations
+
+
+def _is_equation_valid(lhs: str, rhs: str, timeout: int = 1) -> bool:
+    """
+    Return True if SymPy confirms  simplify(parse_latex(lhs) - parse_latex(rhs)) == 0.
+    Uses the same SIGALRM-based timeout guard as check_sympy_equivalence.
+    """
+    signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(timeout)
+    try:
+        sym_lhs = parse_latex(lhs)
+        sym_rhs = parse_latex(rhs)
+        result = simplify(sym_lhs - sym_rhs) == 0
+        signal.alarm(0)
+        return bool(result)
+    except (TimeoutException, LaTeXParsingError, Exception):
+        signal.alarm(0)
+        return False
+
+
+def _equations_are_equivalent(lhs1: str, rhs1: str, lhs2: str, rhs2: str, timeout: int = 1) -> bool:
+    """
+    Return True if two equations are symbolically the same, i.e.
+      parse_latex(lhs1) - parse_latex(rhs1)  ≡  parse_latex(lhs2) - parse_latex(rhs2)
+    This lets us match  'x = 2'  in the completion against  '2 = x'  in the trace.
+    """
+    signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(timeout)
+    try:
+        diff1 = parse_latex(lhs1) - parse_latex(rhs1)
+        diff2 = parse_latex(lhs2) - parse_latex(rhs2)
+        result = simplify(diff1 - diff2) == 0
+        signal.alarm(0)
+        return bool(result)
+    except (TimeoutException, LaTeXParsingError, Exception):
+        signal.alarm(0)
+        return False
+
+
+def equation_correctness_reward(completions, **kwargs):
+    """
+    Reward: Equation Validity Check.
+
+    For each completion:
+      1. Extract all 'LHS = RHS' equations from inside the <think> block.
+      2. For each equation, verify mathematical correctness via SymPy
+         (simplify(LHS - RHS) == 0, with a 1-second timeout per equation).
+      3. Compute validity_ratio = n_valid / n_total.
+
+    Counts per sample:
+      n_total        : total equations extracted from <think>
+      n_valid        : equations that pass SymPy validation
+
+    Penalty -1.0 : no <think>...</think> block found, OR no equations extracted
+
+    Reward formula — TODO: set values with user.
+    """
+    rewards = []
+
+    for comp in completions:
+        # ── 1. Extract think block ────────────────────────────────────────
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1.0)
+            continue
+
+        think_text = think_match.group(1)
+
+        # ── 2. Extract equations from the think block ─────────────────────
+        comp_equations = _extract_equations(think_text)
+        if not comp_equations:
+            rewards.append(-1.0)
+            continue
+
+        # ── 3. Validate each equation via SymPy ───────────────────────────
+        n_total = len(comp_equations)
+        n_valid = 0
+
+        for lhs, rhs in comp_equations:
+            if _is_equation_valid(lhs, rhs, timeout=1):
+                n_valid += 1
+
+        validity_ratio = n_valid / n_total  # in [0.0, 1.0]
+
+        # ── 4. Assign reward ──────────────────────────────────────────────
+        # +2.0 : all equations valid   (validity_ratio == 1.0)
+        # +1.0 : majority valid        (0.7 <= validity_ratio < 1.0)
+        # -1.0 : too many wrong        (validity_ratio < 0.7)
+        if validity_ratio == 1.0:
+            rewards.append(2.0)
+        elif validity_ratio >= 0.7:
+            rewards.append(1.0)
+        else:
+            rewards.append(-1.0)
+
+    return rewards
+
+
 # ── Reward logging callback ────────────────────────────────────────────────
 # TRL's GRPOTrainer already computes rewards/{func_name}/mean and
 # rewards/{func_name}/std for every function in reward_funcs, plus
@@ -778,7 +919,7 @@ training_args = GRPOConfig(
     reward_weights=[
         2.5, 0.8, 0.5, 1.0,
         2.0, 1.5, 2.0, 2.0,
-        1.5, 1.5, 2.0, 1.5, 2.5
+        1.5, 1.5, 2.0, 1.5, 2.5, 1.5
     ]
 )
 
@@ -800,6 +941,7 @@ trainer = GRPOTrainer(
         unclosed_think_penalty,
         loop_penalty,
         semantic_similarity_reward,     # Semantic similarity gated on correctness
+        equation_correctness_reward,     # Equation validity: +2 all correct, +1 >=70%, -1 <70%
     ],
     args=training_args,
     train_dataset=grpo_dataset,
