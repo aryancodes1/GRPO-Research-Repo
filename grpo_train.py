@@ -219,37 +219,42 @@ def check_sympy_equivalence(model_expr: str, target_expr: str, timeout: int = 1)
 def sympy_exact_match_reward(completions, target_answer, **kwargs):
     """
     Reward Function: Final Answer Equivalence
-    Grades the extracted \boxed{} content using symbolic equivalence, 
+    Grades the extracted \boxed{} content using symbolic equivalence,
     falling back to exact string match if symbolic parsing fails.
+
+    Normalized to [-1, +1]:
+      +1.0 : correct answer (exact or symbolic match)
+      -0.5 : no \boxed{} answer found
+      -1.0 : wrong answer
     """
     rewards = []
     for comp, target in zip(completions, target_answer):
         # 1. Extract Model Answer
         matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", comp)
         model_extracted = matches[-1].strip() if matches else ""
-        
+
         # 2. Extract Target Answer
         target_clean = str(target).strip()
         target_matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", target_clean)
         if target_matches:
             target_clean = target_matches[-1].strip()
-            
-        # 3. Base Case: No answer extracted
+
+        # 3. Base Case: No answer extracted — mild penalty (tried but failed to commit)
         if not model_extracted:
-            rewards.append(0.0)
+            rewards.append(-0.5)
             continue
-            
+
         # 4. Fast Path: Exact string match
         if model_extracted == target_clean:
             rewards.append(1.0)
             continue
-            
+
         # 5. Robust Path: SymPy Equivalence Check
         if check_sympy_equivalence(model_extracted, target_clean, timeout=1):
             rewards.append(1.0)
         else:
-            rewards.append(0.0)
-            
+            rewards.append(-1.0)
+
     return rewards
 
 def step_by_step_accuracy(completions, **kwargs):
@@ -290,78 +295,43 @@ def step_by_step_accuracy(completions, **kwargs):
 
 def reasoning_completeness(completions, **kwargs):
     """
-    Reward 3: Enforces rigorous case coverage and prevents premature termination.
-    Checks that the TAIL of the <think> block contains a conclusion marker.
+    Structural Format Completeness Check.
 
-    Scoping to the tail of <think> (not the full completion) prevents the model
-    from hacking this by appending boilerplate like "so we get the answer" after
-    </think> as filler text.
+    Verifies that every completion has the full expected structure:
+      <think> ... </think>\\boxed{answer}
 
-    The think content must also be >= 200 non-whitespace chars to prevent trivially
-    short blocks from earning the reward.
+    Three components are checked independently:
+      1. Has a <think> opening tag
+      2. Has a matching </think> closing tag (i.e. the block is properly closed)
+      3. Has a \\boxed{} answer AFTER the last </think>
 
-    Reward +1.0 : think block is substantial AND tail has a conclusion marker
-    Reward +0.5 : think block is substantial but tail has no conclusion marker
-    Reward  0.0 : no <think> block, or think content < 200 non-ws chars
+    Normalized to [-1, +1]:
+      +1.0 : all three present — complete and correct format
+       0.0 : <think>...</think> closed but no \\boxed{} after it
+      -1.0 : <think> opened but never closed (truncated / runaway generation)
+      -1.0 : no <think> tag at all
     """
     rewards = []
-    conclusion_markers = ["finally", "conclude", "in conclusion", "solution is", "answer is", "we get", "therefore"]
     for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(-1)
+        has_open  = "<think>"  in comp
+        has_close = "</think>" in comp
+
+        if not has_open or not has_close:
+            # No think block at all, or opened but never closed
+            rewards.append(-1.0)
             continue
 
-        inner = think_match.group(1)
-        # Require substantial non-whitespace content in think block
-        non_ws = len(re.sub(r"\s+", "", inner))
-        if non_ws < 200:
-            rewards.append(0.0)
-            continue
+        # Check that \boxed{} exists AFTER the last </think>
+        last_close_pos = comp.rfind("</think>")
+        after_think    = comp[last_close_pos + len("</think>"):]
+        has_boxed      = "\\boxed{" in after_think
 
-        tail = inner.strip()[-200:].lower()
-        if any(marker in tail for marker in conclusion_markers):
-            rewards.append(1.0)
+        if has_boxed:
+            rewards.append(1.0)   # complete: closed think block + answer present
         else:
-            rewards.append(0.5)
+            rewards.append(0.0)   # closed think block but missing the answer
+
     return rewards
-
-
-def numeric_reasoning_depth(completions, **kwargs):
-    """
-    Reward 4: Prioritizes deep deduction.
-    Measures the density of unambiguous mathematical operators INSIDE <think> only.
-
-    Scoping to <think> prevents the model from hacking this by injecting math
-    symbols outside the reasoning block (e.g. in the boxed answer area).
-
-    Note: bare '-' is intentionally excluded because it fires on English hyphens
-    and em-dashes in regular prose (e.g. "step-by-step").
-
-    Reward +1.0 : > 30 math operator occurrences inside <think>
-    Reward +0.5 : > 10 math operator occurrences inside <think>
-    Reward  0.0 : <= 10 operators, or no <think> block present
-    """
-    rewards = []
-    # '-' deliberately excluded: too common in English prose (hyphens, dashes)
-    math_ops = {'+', '*', '/', '^', '\\sqrt', '\\frac', '_{', '^{'}
-    for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(-1)
-            continue
-
-        inner = think_match.group(1)
-        op_count = sum(inner.count(op) for op in math_ops)
-
-        if op_count > 30:
-            rewards.append(1.0)
-        elif op_count > 10:
-            rewards.append(0.5)
-        else:
-            rewards.append(0.0)
-    return rewards
-
 
 def think_tag_start_reward(completions, **kwargs):
     """
@@ -371,8 +341,9 @@ def think_tag_start_reward(completions, **kwargs):
     This is the most basic structural requirement — without it, the rest of the
     format is meaningless.
 
-    Reward  +1.0 : completion starts with <think>
-    Penalty -2.0 : completion does not start with <think>
+    Normalized to [-1, +1]:
+      +1.0 : completion starts with <think>
+      -1.0 : completion does not start with <think>
     """
     rewards = []
     for comp in completions:
@@ -380,187 +351,7 @@ def think_tag_start_reward(completions, **kwargs):
         if stripped.startswith("<think>"):
             rewards.append(1.0)
         else:
-            rewards.append(-2.0)
-    return rewards
-
-
-def think_content_length_reward(completions, **kwargs):
-    """
-    Format Check 2: Is there enough content between <think> and </think>?
-
-    Extracts the text between the FIRST <think> and the FIRST </think> tags
-    and checks its length after stripping whitespace. This prevents the model
-    from hacking the reward by stuffing spaces/newlines to inflate the count.
-
-    Reward   1.0 : think-block content has >= 300 non-whitespace characters (acceptable reasoning)
-    Penalty -2.0 : think-block content has  < 300 non-whitespace characters (trivially short / empty)
-
-    If no think block is found at all, applies the -2.0 penalty.
-    """
-    rewards = []
-    for comp in completions:
-        match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if match:
-            # Strip ALL whitespace before counting to prevent padding hacks
-            content = match.group(1).strip()
-            non_ws_chars = len(re.sub(r"\s+", "", content))
-            if non_ws_chars >= 300:
-                rewards.append(1.0)
-            else:
-                rewards.append(-2.0)
-        else:
-            # No think block found — penalise
-            rewards.append(-2.0)
-    return rewards
-
-
-def boxed_outside_think_reward(completions, **kwargs):
-    """
-    Format Check 3: Is the \boxed{} answer OUTSIDE (after) the </think> tags?
-
-    Finds the position of the LAST </think> tag and checks whether \boxed{}
-    appears strictly after it. Using the LAST </think> guards against the
-    multiple-tag hack where a model places extra closing tags before the answer.
-
-    Reward  +2.0 : \boxed{} exists and appears after the final </think>
-    Penalty -1.0 : \boxed{} is missing, or does not appear after the final </think>
-    """
-    rewards = []
-    for comp in completions:
-        # Use rfind to get the position of the LAST </think> tag
-        last_close_tag_pos = comp.rfind("</think>")
-        boxed_pos = comp.find("\\boxed{")
-
-        if (boxed_pos != -1) and (last_close_tag_pos != -1) and (boxed_pos > last_close_tag_pos):
-            rewards.append(2.0)
-        else:
             rewards.append(-1.0)
-    return rewards
-
-
-def clean_outside_think_reward(completions, **kwargs):
-    """
-    Format Check 4: Is the text OUTSIDE <think>...</think> clean?
-
-    The ideal completion looks like:
-        <think> ... all reasoning ... </think>\boxed{answer}
-
-    NOTHING except the \boxed{} answer should appear outside the think block.
-    Any extra prose ("Therefore...", "The answer is...", filler sentences, etc.)
-    means the model is leaking reasoning outside the designated zone.
-
-    Method:
-      1. Find the LAST </think> tag (rfind — consistent with FC3 to close the
-         find-vs-rfind exploit where a model inserts an early fake </think>
-         with filler between two closing tags, keeping chars under 50)
-      2. Collect: everything BEFORE <think> + everything AFTER the LAST </think>
-      3. Strip all \boxed{...} occurrences (expected and allowed)
-      4. Strip stray <think>/<think> tag strings (structural tokens, not content)
-      5. Count remaining non-whitespace characters
-
-    Reward  +1.0 : <= 50 non-ws chars outside after cleanup
-                   (clean format — only the boxed answer lives outside think)
-    Penalty -2.0 : >  50 non-ws chars outside after cleanup
-                   (model is writing reasoning / filler outside think tags)
-    Penalty -1.0 : no </think> tag found (structure too broken to evaluate)
-    """
-    rewards = []
-    for comp in completions:
-        think_start    = comp.find("<think>")
-        # Use rfind (LAST </think>) — consistent with FC3, closes the
-        # early-fake-tag exploit
-        last_think_end = comp.rfind("</think>")
-
-        if last_think_end == -1:
-            # No closing tag — can't determine outside content
-            rewards.append(-1.0)
-            continue
-
-        # Text before the FIRST <think> (should be empty ideally)
-        before_think = comp[:think_start] if think_start != -1 else ""
-        # Text after the LAST </think>
-        after_think  = comp[last_think_end + len("</think>"):]
-        outside_text = before_think + after_think
-
-        # Strip \boxed{...} — the boxed answer is expected and allowed
-        outside_cleaned = re.sub(
-            r'\\boxed\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}',
-            "",
-            outside_text
-        )
-        # Strip stray <think> / </think> tag strings — structural tokens,
-        # not reasoning content; must not count toward the char limit
-        outside_cleaned = re.sub(r'</?think>', "", outside_cleaned)
-
-        remaining_non_ws = len(re.sub(r"\s+", "", outside_cleaned))
-
-        if remaining_non_ws <= 50:
-            rewards.append(1.0)
-        else:
-            rewards.append(-2.0)
-    return rewards
-
-
-def answer_in_thinking_penalty(completions, **kwargs):
-    """
-    Penalizes the model if it outputs the final \boxed{} answer inside the <think> tags.
-    This forces the model to conclude its reasoning before committing to an answer.
-    """
-    rewards = []
-    for comp in completions:
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if think_match and "\\boxed{" in think_match.group(1):
-            rewards.append(-1.0)
-        else:
-            rewards.append(0.0)
-    return rewards
-
-def baseline_trace_length_penalty(completions, baseline_trace, **kwargs):
-    """
-    Penalizes completions whose <think> block is longer than the reference
-    DeepSeek-R1 baseline trace. Scoped to think-block content only so that
-    text outside <think> (e.g. the \boxed{} line) does not inflate the count.
-
-    Penalty -1.0 : think-block length > baseline trace length
-    Reward   0.0 : think-block length <= baseline trace length
-    Penalty -1.0 : no complete <think>...</think> block found
-    """
-    rewards = []
-    for comp, trace in zip(completions, baseline_trace):
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(-1.0)
-            continue
-
-        think_content = think_match.group(1)
-        if len(think_content) > len(str(trace)):
-            rewards.append(-1.0)
-        else:
-            rewards.append(0.0)
-    return rewards
-
-def unclosed_think_penalty(completions, **kwargs):
-    """
-    Penalizes the model if it opens a <think> tag but fails to close it.
-    This trains the policy to manage its token budget and arrive at a conclusion.
-
-    Scoped to think-tag structure only — no full-text search.
-
-    Penalty -2.0 : <think> exists but </think> is missing (unclosed block)
-    Penalty -1.0 : no <think> tag at all (no reasoning block started)
-    Reward   0.0 : complete <think>...</think> block found
-    """
-    rewards = []
-    for comp in completions:
-        has_open  = "<think>"  in comp
-        has_close = "</think>" in comp
-
-        if has_open and not has_close:
-            rewards.append(-2.0)  # opened but never closed
-        elif not has_open:
-            rewards.append(-1.0)  # no think block at all
-        else:
-            rewards.append(0.0)   # properly closed
     return rewards
 
 def loop_penalty(completions, **kwargs):
@@ -606,7 +397,7 @@ def loop_penalty(completions, **kwargs):
         # Trigger 1: A 15-word sequence is repeated 4+ times
         # Trigger 2: Less than 50% of lines are unique
         if max_repetition_count > 3 or (len(lines) > 10 and line_repetition_ratio < 0.5):
-            rewards.append(-1.5)
+            rewards.append(-1.0)
         else:
             rewards.append(0.0)
 
@@ -658,6 +449,8 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
             all_think_chunks.extend(t_chunks)
             all_trace_chunks.extend(b_chunks)
             sample_indices.append(i)
+        else:
+            rewards.append(-1.0)
 
     # ── Batch encode all chunks in a single pass ──────────────────────────
     avg_similarities = {}
@@ -684,7 +477,7 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
             rewards.append(-1.0)
             continue
 
-        sim = max(0.0, avg_similarities[i])  
+        sim = max(0.0, avg_similarities[i])
 
         # Extract model answer from \boxed{}
         matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", comp)
@@ -708,149 +501,20 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
                     model_extracted, target_clean, timeout=1
                 )
 
+        # Smooth blend: avoid the hard cliff at sim=0.5.
+        # Correct answers: reward scales linearly with similarity in [0, +1].
+        # Wrong answers:   reward is a mild penalty scaled by how far the
+        #                  reasoning was from the reference (less wrong → less penalty).
+        # This gives the model a differentiable signal even when it's incorrect.
         if is_correct:
-            if(sim >= 0.5):
-                rewards.append(sim)
-            else:
-                rewards.append(-(1-sim))
+            rewards.append(float(sim))          # [0.0, +1.0]
         else:
-            rewards.append(-1.0)
+            rewards.append(float(sim - 1.0))    # [-1.0, 0.0]
 
     return rewards
 
 
-# ── Equation extraction helpers ───────────────────────────────────────────────
 
-# Matches LaTeX equations of the form  LHS = RHS  where neither side is empty.
-# Covers bare math, \frac, \sqrt, \sum, \int etc. by capturing everything up to
-# the next newline / end-of-block, then splitting on the FIRST '='.
-# We deliberately exclude inequality operators (≠ ≤ ≥ < >) to only grade strict
-# equality statements that SymPy can verify via simplify(LHS - RHS) == 0.
-_EQ_PATTERN = re.compile(
-    r"(?<![<>!])=(?![=>])",   # a bare '=' that is NOT part of !=, ==, <=, >=
-)
-
-def _extract_equations(text: str) -> list[str]:
-    """
-    Extract candidate 'LHS = RHS' equations from a block of LaTeX/mixed text.
-
-    Strategy:
-      1. Split on newlines to get individual lines.
-      2. For each line, find the FIRST bare '=' (ignoring !=, ==, <=, >=).
-      3. Treat everything before that '=' as LHS and everything after as RHS.
-      4. Return (lhs, rhs) string pairs where both sides are non-empty after stripping.
-    """
-    equations = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # Find position of first bare '='
-        match = _EQ_PATTERN.search(line)
-        if match is None:
-            continue
-        lhs = line[:match.start()].strip()
-        rhs = line[match.end():].strip()
-        # Discard degenerate or empty sides
-        if lhs and rhs:
-            equations.append((lhs, rhs))
-    return equations
-
-
-def _is_equation_valid(lhs: str, rhs: str, timeout: int = 1) -> bool:
-    """
-    Return True if SymPy confirms  simplify(parse_latex(lhs) - parse_latex(rhs)) == 0.
-    Uses the same SIGALRM-based timeout guard as check_sympy_equivalence.
-    """
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(timeout)
-    try:
-        sym_lhs = parse_latex(lhs)
-        sym_rhs = parse_latex(rhs)
-        result = simplify(sym_lhs - sym_rhs) == 0
-        signal.alarm(0)
-        return bool(result)
-    except (TimeoutException, LaTeXParsingError, Exception):
-        signal.alarm(0)
-        return False
-
-
-def _equations_are_equivalent(lhs1: str, rhs1: str, lhs2: str, rhs2: str, timeout: int = 1) -> bool:
-    """
-    Return True if two equations are symbolically the same, i.e.
-      parse_latex(lhs1) - parse_latex(rhs1)  ≡  parse_latex(lhs2) - parse_latex(rhs2)
-    This lets us match  'x = 2'  in the completion against  '2 = x'  in the trace.
-    """
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(timeout)
-    try:
-        diff1 = parse_latex(lhs1) - parse_latex(rhs1)
-        diff2 = parse_latex(lhs2) - parse_latex(rhs2)
-        result = simplify(diff1 - diff2) == 0
-        signal.alarm(0)
-        return bool(result)
-    except (TimeoutException, LaTeXParsingError, Exception):
-        signal.alarm(0)
-        return False
-
-
-def equation_correctness_reward(completions, **kwargs):
-    """
-    Reward: Equation Validity Check.
-
-    For each completion:
-      1. Extract all 'LHS = RHS' equations from inside the <think> block.
-      2. For each equation, verify mathematical correctness via SymPy
-         (simplify(LHS - RHS) == 0, with a 1-second timeout per equation).
-      3. Compute validity_ratio = n_valid / n_total.
-
-    Counts per sample:
-      n_total        : total equations extracted from <think>
-      n_valid        : equations that pass SymPy validation
-
-    Penalty -1.0 : no <think>...</think> block found, OR no equations extracted
-
-    Reward formula — TODO: set values with user.
-    """
-    rewards = []
-
-    for comp in completions:
-        # ── 1. Extract think block ────────────────────────────────────────
-        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if not think_match:
-            rewards.append(-1.0)
-            continue
-
-        think_text = think_match.group(1)
-
-        # ── 2. Extract equations from the think block ─────────────────────
-        comp_equations = _extract_equations(think_text)
-        if not comp_equations:
-            rewards.append(-1.0)
-            continue
-
-        # ── 3. Validate each equation via SymPy ───────────────────────────
-        n_total = len(comp_equations)
-        n_valid = 0
-
-        for lhs, rhs in comp_equations:
-            if _is_equation_valid(lhs, rhs, timeout=1):
-                n_valid += 1
-
-        validity_ratio = n_valid / n_total  # in [0.0, 1.0]
-
-        # ── 4. Assign reward ──────────────────────────────────────────────
-        # +2.0 : all equations valid   (validity_ratio == 1.0)
-        # +1.0 : majority valid        (0.7 <= validity_ratio < 1.0)
-        # -1.0 : too many wrong        (validity_ratio < 0.7)
-        if validity_ratio == 1.0:
-            rewards.append(2.0)
-        elif validity_ratio >= 0.7:
-            rewards.append(1.0)
-        else:
-            rewards.append(-1.0)
-
-    return rewards
 
 
 # ── Reward logging callback ────────────────────────────────────────────────
@@ -916,32 +580,38 @@ training_args = GRPOConfig(
     num_completions_to_print=4,
     # ──────────────────────────────────────────────────────
 
-    reward_weights=[
-        2.5, 0.8, 0.5, 1.0,
-        2.0, 1.5, 2.0, 2.0,
-        1.5, 1.5, 2.0, 1.5, 2.5, 1.5
-    ]
+    # ── Reward weights (one per reward function, same order as reward_funcs) ──
+    # All rewards are in [-1, +1]. Weights reflect priority:
+    #   - sympy_exact_match_reward   : highest — ground truth correctness signal
+    #   - semantic_similarity_reward : second  — rewards correct reasoning path
+    #   - reasoning_completeness     : high    — enforces <think>...</think>\boxed{} contract
+    #   - step_by_step_accuracy      : moderate — encourages structured reasoning
+    #   - think_tag_start_reward     : moderate — enforces opening format
+    #   - loop_penalty               : lower   — anti-degeneration guard
+    reward_weights=[3.0, 2.0, 2.0, 1.5, 1.5, 1.0]
 )
 
 trainer = GRPOTrainer(
     model=model,
     peft_config=peft_config,
-    # Reward functions in the order matching reward_weights above
+    # ── 6 core reward functions (down from 14) ──────────────────────────────
+    # All signals are normalized to [-1, +1] to prevent any single function
+    # from dominating the gradient. Removed:
+    #   - equation_correctness_reward    : penalized valid solving steps (false negatives)
+    #   - baseline_trace_length_penalty  : suppressed exploration for a small model
+    #   - numeric_reasoning_depth        : proxy metric, gamed by symbol stuffing
+    #   - think_content_length_reward    : redundant with step_by_step_accuracy
+    #   - boxed_outside_think_reward     : merged into reasoning_completeness
+    #   - clean_outside_think_reward     : low signal-to-noise for 1B model
+    #   - answer_in_thinking_penalty     : rarely fired, added noise
+    #   - unclosed_think_penalty         : merged into reasoning_completeness
     reward_funcs=[
-        sympy_exact_match_reward,
-        step_by_step_accuracy,
-        reasoning_completeness,
-        numeric_reasoning_depth,
-        think_tag_start_reward,          # Format Check 1: must start with <think>
-        think_content_length_reward,     # Format Check 2: think block >= 100 non-ws chars
-        boxed_outside_think_reward,      # Format Check 3: \boxed{} must be after </think>
-        clean_outside_think_reward,      # Format Check 4: nothing but \boxed{} outside think
-        answer_in_thinking_penalty,
-        baseline_trace_length_penalty,
-        unclosed_think_penalty,
-        loop_penalty,
-        semantic_similarity_reward,     # Semantic similarity gated on correctness
-        equation_correctness_reward,     # Equation validity: +2 all correct, +1 >=70%, -1 <70%
+        sympy_exact_match_reward,        # [-1, +1] Ground truth correctness
+        semantic_similarity_reward,      # [-1, +1] Reasoning path quality (smooth gate)
+        reasoning_completeness,          # [-1, +1] Structural: <think>...</think>\boxed{}
+        step_by_step_accuracy,           # [-1, +1] Structured reasoning markers
+        think_tag_start_reward,          # [-1, +1] Format: must open with <think>
+        loop_penalty,                    # [-1,  0] Anti-degeneration guard
     ],
     args=training_args,
     train_dataset=grpo_dataset,
