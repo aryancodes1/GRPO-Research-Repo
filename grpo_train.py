@@ -514,7 +514,73 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     return rewards
 
 
+def answer_consistency_reward(completions, **kwargs):
+    """
+    Internal Consistency Check: Does the final answer inside <think> match
+    the final answer outside </think>?
 
+    A well-formed completion should look like:
+      <think>
+        ... reasoning ...
+        \\boxed{X}   ← scratch/intermediate answer
+      </think>
+      \\boxed{X}    ← final committed answer (must match)
+
+    Method:
+      1. Split the completion into INSIDE (think block) and OUTSIDE text.
+      2. Extract the LAST \\boxed{} from inside the think block.
+      3. Extract the LAST \\boxed{} from outside (after the last </think>).
+      4. Compare them: exact string match first, SymPy equivalence as fallback.
+
+    Normalized to [-1, +1]:
+      +1.0 : both present and consistent (inner answer == outer answer)
+      -1.0 : both present but inconsistent (model changed its mind)
+       0.0 : no \\boxed{} found inside <think> (model didn't commit inside)
+      -0.5 : no \\boxed{} found outside </think> (no final answer)
+      -1.0 : no <think>...</think> block at all
+    """
+    _BOXED_RE = re.compile(r"\\\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
+
+    rewards = []
+    for comp in completions:
+        # ── 1. Locate the think block ─────────────────────────────────────
+        think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
+        if not think_match:
+            rewards.append(-1.0)
+            continue
+
+        inside_text  = think_match.group(1)
+        # Everything after the LAST </think>
+        last_close   = comp.rfind("</think>")
+        outside_text = comp[last_close + len("</think>"):]
+
+        # ── 2. Extract last \boxed{} from each zone ───────────────────────
+        inner_matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", inside_text)
+        outer_matches = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", outside_text)
+
+        inner_answer = inner_matches[-1].strip() if inner_matches else ""
+        outer_answer = outer_matches[-1].strip() if outer_matches else ""
+
+        # ── 3. Edge cases ─────────────────────────────────────────────────
+        if not outer_answer:
+            # No committed final answer outside think
+            rewards.append(-0.5)
+            continue
+
+        if not inner_answer:
+            # Model didn't write a boxed answer during reasoning — neutral
+            rewards.append(0.0)
+            continue
+
+        # ── 4. Compare: exact match first, then SymPy equivalence ─────────
+        if inner_answer == outer_answer:
+            rewards.append(0.5)
+        elif check_sympy_equivalence(inner_answer, outer_answer, timeout=1):
+            rewards.append(0.5)
+        else:
+            rewards.append(-1.0)  # inconsistent: think says X, output says Y
+
+    return rewards
 
 
 # ── Reward logging callback ────────────────────────────────────────────────
@@ -547,14 +613,14 @@ training_args = GRPOConfig(
 
     per_device_train_batch_size=4,
     gradient_accumulation_steps=2,
-    num_generations=4,
+    num_generations=8,
 
-    max_completion_length=2048,
+    max_completion_length=4096,
 
     # ───────────── vLLM ─────────────
     use_vllm=True,
     vllm_mode="colocate",
-    vllm_gpu_memory_utilization=0.5,
+    vllm_gpu_memory_utilization=0.6,
     vllm_max_model_length=4096,
     # ─────────────────────────────────
 
@@ -582,33 +648,24 @@ training_args = GRPOConfig(
 
     # ── Reward weights (one per reward function, same order as reward_funcs) ──
     # All rewards are in [-1, +1]. Weights reflect priority:
-    #   - sympy_exact_match_reward   : highest — ground truth correctness signal
-    #   - semantic_similarity_reward : second  — rewards correct reasoning path
-    #   - reasoning_completeness     : high    — enforces <think>...</think>\boxed{} contract
-    #   - step_by_step_accuracy      : moderate — encourages structured reasoning
-    #   - think_tag_start_reward     : moderate — enforces opening format
-    #   - loop_penalty               : lower   — anti-degeneration guard
-    reward_weights=[3.0, 2.0, 2.0, 1.5, 1.5, 1.0]
+    #   - sympy_exact_match_reward    : highest — ground truth correctness signal
+    #   - semantic_similarity_reward  : second  — rewards correct reasoning path
+    #   - reasoning_completeness      : high    — enforces <think>...</think>\boxed{} contract
+    #   - answer_consistency_reward   : high    — inner boxed must match outer boxed
+    #   - step_by_step_accuracy       : moderate — encourages structured reasoning
+    #   - think_tag_start_reward      : moderate — enforces opening format
+    #   - loop_penalty                : lower   — anti-degeneration guard
+    reward_weights=[3.0, 2.0, 2.0, 2.0, 1.5, 1.5, 1.0]
 )
 
 trainer = GRPOTrainer(
     model=model,
     peft_config=peft_config,
-    # ── 6 core reward functions (down from 14) ──────────────────────────────
-    # All signals are normalized to [-1, +1] to prevent any single function
-    # from dominating the gradient. Removed:
-    #   - equation_correctness_reward    : penalized valid solving steps (false negatives)
-    #   - baseline_trace_length_penalty  : suppressed exploration for a small model
-    #   - numeric_reasoning_depth        : proxy metric, gamed by symbol stuffing
-    #   - think_content_length_reward    : redundant with step_by_step_accuracy
-    #   - boxed_outside_think_reward     : merged into reasoning_completeness
-    #   - clean_outside_think_reward     : low signal-to-noise for 1B model
-    #   - answer_in_thinking_penalty     : rarely fired, added noise
-    #   - unclosed_think_penalty         : merged into reasoning_completeness
     reward_funcs=[
         sympy_exact_match_reward,        # [-1, +1] Ground truth correctness
         semantic_similarity_reward,      # [-1, +1] Reasoning path quality (smooth gate)
         reasoning_completeness,          # [-1, +1] Structural: <think>...</think>\boxed{}
+        answer_consistency_reward,       # [-1, +1] Inner \boxed{} == outer \boxed{}
         step_by_step_accuracy,           # [-1, +1] Structured reasoning markers
         think_tag_start_reward,          # [-1, +1] Format: must open with <think>
         loop_penalty,                    # [-1,  0] Anti-degeneration guard
