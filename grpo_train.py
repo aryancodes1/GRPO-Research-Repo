@@ -1,7 +1,6 @@
 import os
 import re
 import json
-import math
 import numpy as np
 import pandas as pd
 import torch
@@ -9,7 +8,7 @@ from datasets import load_dataset, Dataset
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, TrainerCallback
 from peft import LoraConfig, PeftModel
 from trl import GRPOConfig, GRPOTrainer
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import SentenceTransformer, models as st_models
 
 MODEL_ID = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
 HUB_TARGET_REPO = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-06"
@@ -26,10 +25,26 @@ LOGGING_DIR = "./logs"
 REWARD_LOG_PATH = "./reward_log.jsonl"
 
 # ── Encoder model for semantic similarity reward ──────────────────────────────
-# Loaded once globally to avoid re-loading on every reward call.
-_similarity_encoder = SentenceTransformer("all-MiniLM-L6-v2")
-_similarity_encoder.max_seq_length = 512
+# MathBERT (tbs17/MathBERT) is a BERT model pretrained on mathematical corpora
+# (max tokenizer limit = 512 tokens).  Because it is not a native sentence-
+# transformers checkpoint we build it manually with mean-pooling, which is the
+# standard approach for adapting any HuggingFace transformer for sentence
+# embeddings.
+_MATHBERT_MODEL = "tbs17/MathBERT"
+_word_embedding_model = st_models.Transformer(_MATHBERT_MODEL)
+_pooling_model = st_models.Pooling(
+    _word_embedding_model.get_word_embedding_dimension(),
+    pooling_mode_mean_tokens=True,
+)
+_similarity_encoder = SentenceTransformer(modules=[_word_embedding_model, _pooling_model])
 _similarity_encoder.eval()
+
+# Number of chunks per sample, derived from model token limits:
+#   LLM max output  = 4096 tokens
+#   Encoder max seq = _similarity_encoder.max_seq_length  (512 for MathBERT)
+#   => chunks needed = 4096 // 512 = 8  (adapts automatically on model swap)
+_LLM_MAX_TOKENS = 4096
+_NUM_SIM_CHUNKS = max(1, _LLM_MAX_TOKENS // _similarity_encoder.max_seq_length)
 
 # ── Checkpoint resumption ─────────────────────────────────────────────────────
 # Set RESUME_FROM_CHECKPOINT to the Hub repo ID you're pushing to:
@@ -423,26 +438,30 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     """
     Reward: Chunked Semantic Similarity between completion reasoning and baseline trace.
 
-    The number of chunks N is determined automatically per sample so that every
-    chunk of both texts fits within the encoder's sequence-length limit:
+    The number of chunks N is fixed per encoder model:
+        N = _LLM_MAX_TOKENS // _similarity_encoder.max_seq_length
+          = 4096 // 512  = 8  (for MathBERT with max_seq_length=512)
 
-        N = ceil(max(len(think), len(trace)) / ENCODER_MAX_CHARS)
+    Both the completion <think> block and the baseline trace are split into
+    exactly N proportional segments. Chunk sizes differ between the two texts
+    (they have different lengths) but the count N is the same, keeping the
+    positional pairing valid. Since each chunk is 1/N of a ~4096-token output,
+    it comfortably fits within the encoder's token limit.
 
-    Both texts are then split into exactly N proportional segments — the chunk
-    sizes differ between the two texts (since they have different lengths) but
-    the count N is the same, keeping positional pairing valid. Each chunk pair
-    is encoded with all-MiniLM-L6-v2 and compared via cosine similarity; the
-    mean across all N chunks is the sample-level similarity.
+    Each chunk pair is encoded with MathBERT + mean-pooling and compared via
+    cosine similarity; the mean across all N chunks is the sample-level score.
 
     Reward assignment:
       - If \\boxed{} answer is CORRECT: reward = sim in [0.0, +1.0]
       - If \\boxed{} answer is WRONG:   reward = mild negative scaled by similarity
       - If no <think> block present:   reward = -1.0
     """
-    ENCODER_MAX_CHARS = 512   # encoder sequence-length limit (chars ≈ tokens)
-
     # ── Collect all corresponding chunk pairs across samples ──────────────
-    # sample_meta: list of (sample_index, N) for later slicing
+    # NUM_CHUNKS is fixed per encoder: _LLM_MAX_TOKENS // encoder.max_seq_length
+    # Both texts are split into exactly _NUM_SIM_CHUNKS proportional segments,
+    # so each chunk covers the same fraction of its source text and fits within
+    # the encoder's token limit.
+    # sample_meta: list of (sample_index, N) for later offset-based slicing.
     all_think_chunks = []
     all_trace_chunks = []
     sample_meta = []
@@ -450,7 +469,7 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     for i, (comp, trace) in enumerate(zip(completions, baseline_trace)):
         think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
         if not think_match:
-            continue   # missing <think> → handled via avg_similarities miss below
+            continue   # missing <think> → caught by avg_similarities miss below
 
         think_text = think_match.group(1).strip()
         trace_text = str(trace).strip()
@@ -458,16 +477,12 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
         if not think_text or not trace_text:
             continue
 
-        # N = minimum chunks so every chunk of the longer text fits in 512 chars
-        longer_len = max(len(think_text), len(trace_text))
-        n_chunks = max(1, math.ceil(longer_len / ENCODER_MAX_CHARS))
-
-        t_chunks = _chunk_text_n(think_text, n_chunks)
-        b_chunks = _chunk_text_n(trace_text, n_chunks)
+        t_chunks = _chunk_text_n(think_text, _NUM_SIM_CHUNKS)
+        b_chunks = _chunk_text_n(trace_text, _NUM_SIM_CHUNKS)
 
         all_think_chunks.extend(t_chunks)
         all_trace_chunks.extend(b_chunks)
-        sample_meta.append((i, n_chunks))
+        sample_meta.append((i, _NUM_SIM_CHUNKS))
 
     # ── Batch encode all chunks in a single pass ──────────────────────────
     avg_similarities = {}
