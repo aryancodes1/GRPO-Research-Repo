@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import numpy as np
 import pandas as pd
 import torch
@@ -404,17 +405,16 @@ def loop_penalty(completions, **kwargs):
     return rewards
 
 
-def _chunk_text(text: str, num_chunks: int = 3) -> list:
-    """Splits text into num_chunks roughly equal proportional segments (head, middle, tail)."""
+def _chunk_text_n(text: str, n: int) -> list:
+    """Splits text into exactly n proportional segments."""
     text = text.strip()
     if not text:
-        return [""] * num_chunks
-    n = len(text)
-    chunk_size = max(1, n // num_chunks)
+        return [""] * n
+    length = len(text)
     chunks = []
-    for i in range(num_chunks):
-        start = i * chunk_size
-        end = (i + 1) * chunk_size if i < num_chunks - 1 else n
+    for i in range(n):
+        start = (i * length) // n
+        end = ((i + 1) * length) // n
         chunks.append(text[start:end].strip())
     return chunks
 
@@ -423,34 +423,51 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
     """
     Reward: Chunked Semantic Similarity between completion reasoning and baseline trace.
 
-    Splits both the completion's <think> block and the DeepSeek-R1 baseline trace into 
-    3 proportional segments (head / setup, middle / manipulation, tail / conclusion),
-    encodes each corresponding chunk pair with all-MiniLM-L6-v2 (max_seq_length=512),
-    and computes the average cosine similarity across all blocks.
+    The number of chunks N is determined automatically per sample so that every
+    chunk of both texts fits within the encoder's sequence-length limit:
+
+        N = ceil(max(len(think), len(trace)) / ENCODER_MAX_CHARS)
+
+    Both texts are then split into exactly N proportional segments — the chunk
+    sizes differ between the two texts (since they have different lengths) but
+    the count N is the same, keeping positional pairing valid. Each chunk pair
+    is encoded with all-MiniLM-L6-v2 and compared via cosine similarity; the
+    mean across all N chunks is the sample-level similarity.
 
     Reward assignment:
-      - If \\boxed{} answer is CORRECT: reward =  if (avg_similarity > 0.5) give reward +sim  else -(1-sim)
-      - If \\boxed{} answer is WRONG:   reward = -1.0
+      - If \\boxed{} answer is CORRECT: reward = sim in [0.0, +1.0]
+      - If \\boxed{} answer is WRONG:   reward = mild negative scaled by similarity
       - If no <think> block present:   reward = -1.0
     """
-    rewards = []
-    num_chunks = 4
+    ENCODER_MAX_CHARS = 512   # encoder sequence-length limit (chars ≈ tokens)
 
     # ── Collect all corresponding chunk pairs across samples ──────────────
+    # sample_meta: list of (sample_index, N) for later slicing
     all_think_chunks = []
     all_trace_chunks = []
-    sample_indices = []
+    sample_meta = []
 
     for i, (comp, trace) in enumerate(zip(completions, baseline_trace)):
         think_match = re.search(r"<think>(.*?)</think>", comp, re.DOTALL)
-        if think_match:
-            t_chunks = _chunk_text(think_match.group(1), num_chunks=num_chunks)
-            b_chunks = _chunk_text(str(trace), num_chunks=num_chunks)
-            all_think_chunks.extend(t_chunks)
-            all_trace_chunks.extend(b_chunks)
-            sample_indices.append(i)
-        else:
-            rewards.append(-1.0)
+        if not think_match:
+            continue   # missing <think> → handled via avg_similarities miss below
+
+        think_text = think_match.group(1).strip()
+        trace_text = str(trace).strip()
+
+        if not think_text or not trace_text:
+            continue
+
+        # N = minimum chunks so every chunk of the longer text fits in 512 chars
+        longer_len = max(len(think_text), len(trace_text))
+        n_chunks = max(1, math.ceil(longer_len / ENCODER_MAX_CHARS))
+
+        t_chunks = _chunk_text_n(think_text, n_chunks)
+        b_chunks = _chunk_text_n(trace_text, n_chunks)
+
+        all_think_chunks.extend(t_chunks)
+        all_trace_chunks.extend(b_chunks)
+        sample_meta.append((i, n_chunks))
 
     # ── Batch encode all chunks in a single pass ──────────────────────────
     avg_similarities = {}
@@ -464,12 +481,15 @@ def semantic_similarity_reward(completions, baseline_trace, target_answer, **kwa
             )
             chunk_sims = torch.nn.functional.cosine_similarity(think_emb, trace_emb, dim=1)
 
-        # Reshape to [num_valid_samples, num_chunks] and calculate mean per sample
-        chunk_sims = chunk_sims.view(-1, num_chunks)
-        mean_sims = chunk_sims.mean(dim=1).tolist()
+        # Recover per-sample means using variable chunk counts
+        chunk_sims_list = chunk_sims.tolist()
+        offset = 0
+        for sample_idx, n_chunks in sample_meta:
+            sample_sims = chunk_sims_list[offset: offset + n_chunks]
+            avg_similarities[sample_idx] = sum(sample_sims) / len(sample_sims)
+            offset += n_chunks
 
-        for idx, mean_sim in zip(sample_indices, mean_sims):
-            avg_similarities[idx] = mean_sim
+    rewards = []   # rebuilt in order by the assignment loop below
 
     # ── Assign rewards with answer-correctness gating ────────────────────
     for i, (comp, target) in enumerate(zip(completions, target_answer)):
