@@ -677,8 +677,8 @@ training_args = GRPOConfig(
     # completions/mean_length at all. "none" (the original setting)
     # silently drops all of it.
     report_to=LOGGING_BACKEND,
-    log_completions=True,      # periodically logs sample completions + their reward breakdown
-    num_completions_to_print=4,
+    #log_completions=True,      # periodically logs sample completions + their reward breakdown
+    #num_completions_to_print=4,
     # ──────────────────────────────────────────────────────
 
     # ── Reward weights (one per reward function, same order as reward_funcs) ──
