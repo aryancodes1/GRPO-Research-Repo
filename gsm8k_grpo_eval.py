@@ -1,11 +1,32 @@
+"""
+Faster HF-transformers GSM8K evaluation. Works for the base model alone or
+the base model + GRPO LoRA adapter, controlled by USE_ADAPTER below.
+
+Speedups over the original script:
+  1. LoRA adapter (if used) merged into the base weights
+  2. Prompts sorted by length (less padding, similar finish times per batch)
+  3. Bigger batches
+  4. All attempts generated together with num_return_sequences (no retry rounds)
+  5. Per-sequence early stop once a final \\boxed{...} appears after </think>
+  6. Data parallelism: one thread + full model copy per GPU (e.g. Kaggle T4 x2)
+  7. Live per-question logs (real answer vs LLM answers, correct/incorrect) after every batch
+"""
+
 import csv
+import os
+import pickle
 import re
 import time
+
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-from peft import PeftModel
 from tqdm import tqdm
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
 
 
 # ============================================================
@@ -13,188 +34,27 @@ from tqdm import tqdm
 # ============================================================
 
 base_model_id = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
-adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-04"
+adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-01-berta"
 
-CSV_FILENAME = "gsm8k_grpo_evaluation_results.csv"
+# False -> evaluate ONLY the base model (no adapter loaded)
+# True  -> evaluate base model + GRPO LoRA adapter
+USE_ADAPTER = False
 
-MAX_NEW_TOKENS = 2048
+MODEL_TAG = "grpo" if USE_ADAPTER else "base"
+CSV_FILENAME = f"gsm8k_{MODEL_TAG}_evaluation_results.csv"
 
-MAX_ATTEMPTS = 3
-
-BATCH_SIZE = 4
-
+MAX_NEW_TOKENS = 4096
+MAX_ATTEMPTS = 2          # samples per question (pass@MAX_ATTEMPTS)
+BATCH_SIZE = 4            # questions per batch (x MAX_ATTEMPTS sequences)
 TEMPERATURE = 0.7
-
 SEED = 42
-
 SAMPLE_SIZE = 100
 
+NUM_GPUS = torch.cuda.device_count()   # set to 1 to force single-GPU
 
-# ============================================================
-# 2. GPU INFORMATION
-# ============================================================
-
-print("=" * 60)
-print("GPU INFORMATION")
-print("=" * 60)
-
-if torch.cuda.is_available():
-    print("GPU:", torch.cuda.get_device_name(0))
-    print(
-        f"VRAM: "
-        f"{torch.cuda.get_device_properties(0).total_memory / 1024**3:.2f} GB"
-    )
-else:
-    print("WARNING: CUDA not available!")
-
-print()
-
-
-# ============================================================
-# 3. TOKENIZER
-# ============================================================
-
-tokenizer = AutoTokenizer.from_pretrained(base_model_id)
-
-# Required for batching
-if tokenizer.pad_token is None:
-    tokenizer.pad_token = tokenizer.eos_token
-
-# Left padding is preferable for causal LM generation
-tokenizer.padding_side = "left"
-
-
-# ============================================================
-# 4. LOAD MODEL + ADAPTER
-# ============================================================
-
-print("Loading base model...")
-
-# 2. Configure 4-bit NF4 quantization (commented out — uncomment to enable)
-# bnb_config = BitsAndBytesConfig(
-#     load_in_4bit=True,
-#     bnb_4bit_quant_type="nf4",
-#     bnb_4bit_compute_dtype=torch.bfloat16,
-#     bnb_4bit_use_double_quant=True,
-# )
-
-base_model = AutoModelForCausalLM.from_pretrained(
-    base_model_id,
-    torch_dtype=torch.bfloat16,
-    device_map="auto",
-    attn_implementation="sdpa",
-    # quantization_config=bnb_config,  # uncomment to enable 4-bit QLoRA
-)
-
-print("Applying GRPO LoRA adapter...")
-
-model = PeftModel.from_pretrained(base_model, adapter_id)
-model.eval()
-
-# Enable KV cache
-model.config.use_cache = True
-
-print("GRPO model loaded.")
-print()
-
-
-# ============================================================
-# 5. LOAD GSM8K
-# ============================================================
-
-print("Loading GSM8K...")
-
-dataset = load_dataset(
-    "openai/gsm8k",
-    "main",
-    split="test"
-)
-
-print(f"Original dataset size: {len(dataset)}")
-
-
-# ============================================================
-# 6. ANSWER PARSING & NORMALIZATION
-# ============================================================
-
-def parse_gsm8k_solution(full_answer):
-    """
-    GSM8K ground-truth answers are formatted as:
-        <step-by-step solution> #### <final numeric answer>
-    Returns (solution_text, answer_str).
-    """
-    if "#### " in full_answer:
-        parts = full_answer.split("#### ")
-        solution = parts[0].strip()
-        # Remove commas so "1,000" == "1000"
-        answer = parts[-1].replace(",", "").strip()
-        return solution, answer
-    return full_answer.strip(), None
-
-
-# ============================================================
-# 7. MODEL ANSWER EXTRACTION
-# ============================================================
-
-def extract_model_answer(text):
-    """
-    Extract the last \\boxed{...} answer.
-    Handles simple nested braces reasonably well.
-    """
-    matches = re.findall(
-        r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}",
-        text
-    )
-
-    if matches:
-        # Normalize: strip and remove commas
-        return matches[-1].strip().replace(",", "")
-
-    return None
-
-
-def safe_int(value):
-    """Try to convert value to int. Returns None if not possible."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def answers_match(model_answer, ground_truth):
-    """
-    Compare answers as integers where possible;
-    fall back to string equality otherwise.
-    """
-    if model_answer is None or ground_truth is None:
-        return False
-    model_int = safe_int(model_answer)
-    truth_int = safe_int(ground_truth)
-    if model_int is not None and truth_int is not None:
-        return model_int == truth_int
-    # Fallback: string comparison
-    return model_answer == ground_truth
-
-
-# ============================================================
-# 8. SAMPLE DATA
-# ============================================================
-
-sample_size = min(SAMPLE_SIZE, len(dataset))
-
-sample_dataset = (
-    dataset
-    .shuffle(seed=SEED)
-    .select(range(sample_size))
-)
-
-print(f"Evaluating {len(sample_dataset)} questions (seed={SEED}).")
-print()
-
-
-# ============================================================
-# 9. SYSTEM PROMPT
-# ============================================================
+EARLY_STOP_ON_BOXED = True    # stop a sequence once \boxed{...} appears after </think>
+STOP_CHECK_EVERY = 4          # check stop condition every N generated tokens
+STOP_TAIL_TOKENS = 256        # how many trailing generated tokens to inspect
 
 SYSTEM_PROMPT = (
     "You are a mathematical reasoning assistant. First, think through your steps "
@@ -202,434 +62,443 @@ SYSTEM_PROMPT = (
     "and enclose the final answer inside \\boxed{}."
 )
 
-
-# ============================================================
-# 10. CSV SETUP
-# ============================================================
-
-fieldnames = [
-    "question_number",
-    "question",
-    "actual_answer",
-    "actual_solution",
-    "our_answer",
-    "our_solution",
-    "correct_or_not",
-    "attempts_used",
-    "all_attempts_answers",
-]
-
-csv_file = open(
-    CSV_FILENAME,
-    mode="w",
-    newline="",
-    encoding="utf-8"
-)
-
-writer = csv.DictWriter(
-    csv_file,
-    fieldnames=fieldnames
-)
-
-writer.writeheader()
+BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 
 
 # ============================================================
-# 11. METRICS
+# 2. ANSWER PARSING
 # ============================================================
 
-correct_pass1 = 0
-correct_pass_at_3 = 0
+def parse_gsm8k_solution(full_answer):
+    """GSM8K answers look like: <solution> #### <final numeric answer>."""
+    if "#### " in full_answer:
+        parts = full_answer.split("#### ")
+        solution = parts[0].strip()
+        answer = parts[-1].replace(",", "").strip()
+        return solution, answer
+    return full_answer.strip(), None
 
-total_predictions = len(sample_dataset)
 
-failed_extractions = 0
-
-total_generation_tokens = 0
-
-start_time = time.time()
+def extract_model_answer(text):
+    """Extract the last \\boxed{...} answer (handles one level of nested braces)."""
+    matches = BOXED_RE.findall(text)
+    if matches:
+        return matches[-1].strip().replace(",", "")
+    return None
 
 
 # ============================================================
-# 12. GENERATION FUNCTION
+# 3. EARLY-STOP CRITERIA
 # ============================================================
 
-def generate_batch(batch_items):
+class BoxedAfterThinkStop(StoppingCriteria):
+    """
+    Marks a sequence as finished once its generated text contains a complete
+    \\boxed{...} located after a closing </think>. Only generated tokens are
+    inspected (the system prompt itself mentions </think>).
 
-    batch_messages = []
+    If the model never emits </think> this never fires, so it can only cost
+    time, never change an answer.
+    """
 
-    for item in batch_items:
+    def __init__(self, tokenizer, prompt_len, check_every, tail_tokens):
+        self.tokenizer = tokenizer
+        self.prompt_len = prompt_len
+        self.check_every = check_every
+        self.tail_tokens = tail_tokens
+        self.done = None
 
-        messages = [
-            {
-                "role": "system",
-                "content": SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": item["question"],
-            }
+    def __call__(self, input_ids, scores, **kwargs):
+        batch = input_ids.shape[0]
+
+        if self.done is None:
+            self.done = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+
+        gen_len = input_ids.shape[1] - self.prompt_len
+
+        if gen_len > 0 and gen_len % self.check_every == 0:
+            start = max(self.prompt_len, input_ids.shape[1] - self.tail_tokens)
+            tails = self.tokenizer.batch_decode(
+                input_ids[:, start:], skip_special_tokens=True
+            )
+            for i, tail in enumerate(tails):
+                if self.done[i]:
+                    continue
+                idx = tail.rfind("</think>")
+                if idx != -1 and BOXED_RE.search(tail, idx):
+                    self.done[i] = True
+
+        return self.done.clone()
+
+
+# ============================================================
+# 4. WORKER (one per GPU)
+# ============================================================
+
+def worker(rank, num_workers, shards, out_dir):
+    device = f"cuda:{rank}"
+    torch.cuda.set_device(rank)
+    torch.manual_seed(SEED + rank)
+
+    my_items = shards[rank]  # list of (original_index, question, actual_answer)
+
+    tokenizer = AutoTokenizer.from_pretrained(base_model_id)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
+    # bf16 on Ampere+, fp16 on T4/V100
+    use_bf16 = torch.cuda.get_device_capability(rank)[0] >= 8
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    if rank == 0:
+        print(f"Loading model on {num_workers} GPU(s), dtype={dtype}...")
+
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model_id,
+        torch_dtype=dtype,
+        attn_implementation="sdpa",
+    ).to(device)
+
+    if USE_ADAPTER:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, adapter_id)
+        model = model.merge_and_unload()   # bake LoRA into the weights
+
+    model.eval()
+    model.config.use_cache = True
+
+    if rank == 0:
+        if USE_ADAPTER:
+            print("GRPO model loaded and adapter merged.")
+        else:
+            print("Base model loaded (no adapter).")
+
+    results = {}   # original_index -> {"texts": [...], "token_counts": [...]}
+
+    # live-accuracy counters for this GPU
+    done_count = 0
+    correct_count = 0
+    pass1_count = 0
+
+    batch_ranges = range(0, len(my_items), BATCH_SIZE)
+    iterator = (
+        tqdm(batch_ranges, desc="Evaluating (GPU0)") if rank == 0 else batch_ranges
+    )
+
+    gen_start = time.time()
+
+    for b in iterator:
+        batch = my_items[b : b + BATCH_SIZE]
+
+        batch_messages = [
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question},
+            ]
+            for _, question, _ in batch
         ]
 
-        batch_messages.append(messages)
+        inputs = tokenizer.apply_chat_template(
+            batch_messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            padding=True,
+            return_tensors="pt",
+            return_dict=True,
+        )
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        prompt_len = inputs["input_ids"].shape[1]
 
-    # Tokenize entire batch
-    inputs = tokenizer.apply_chat_template(
-        batch_messages,
-        tokenize=True,
-        add_generation_prompt=True,
-        padding=True,
-        return_tensors="pt",
-        return_dict=True,
-    )
+        stopping = None
+        if EARLY_STOP_ON_BOXED:
+            stopping = StoppingCriteriaList([
+                BoxedAfterThinkStop(
+                    tokenizer,
+                    prompt_len,
+                    STOP_CHECK_EVERY,
+                    STOP_TAIL_TOKENS,
+                )
+            ])
 
-    # Move to GPU
-    inputs = {
-        k: v.to(model.device)
-        for k, v in inputs.items()
-    }
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=True,
+                temperature=TEMPERATURE,
+                num_return_sequences=MAX_ATTEMPTS,
+                use_cache=True,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                stopping_criteria=stopping,
+            )
 
-    input_length = inputs["input_ids"].shape[1]
+        # outputs: (len(batch) * MAX_ATTEMPTS, seq_len); the attempts for
+        # prompt i are rows i*MAX_ATTEMPTS ... (i+1)*MAX_ATTEMPTS - 1
+        for i, (orig_idx, _, actual) in enumerate(batch):
+            texts, counts = [], []
+            for a in range(MAX_ATTEMPTS):
+                gen_ids = outputs[i * MAX_ATTEMPTS + a][prompt_len:]
+                counts.append(int((gen_ids != tokenizer.pad_token_id).sum().item()))
+                texts.append(tokenizer.decode(gen_ids, skip_special_tokens=True))
+            results[orig_idx] = {"texts": texts, "token_counts": counts}
 
-    # --------------------------------------------------------
-    # GENERATION
-    # --------------------------------------------------------
+            # ---------------- live per-question log ----------------
+            answers = [extract_model_answer(t) for t in texts]
+            first_correct = next(
+                (k for k, ans in enumerate(answers) if ans is not None and ans == actual),
+                None,
+            )
 
-    with torch.inference_mode():
+            if first_correct is not None:
+                verdict = f"CORRECT (Attempt {first_correct + 1})"
+                correct_count += 1
+                if first_correct == 0:
+                    pass1_count += 1
+            else:
+                verdict = "INCORRECT"
 
-        outputs = model.generate(
-            **inputs,
+            done_count += 1
 
-            max_new_tokens=MAX_NEW_TOKENS,
+            tqdm.write(
+                f"[GPU{rank}] Q#{orig_idx + 1} | "
+                f"Real: {actual} | "
+                f"LLM tries: {answers} | "
+                f"{verdict}"
+            )
 
-            do_sample=True,
-            temperature=TEMPERATURE,
-
-            use_cache=True,
-
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-
-            return_dict_in_generate=False,
+        # ---------------- per-batch running accuracy ----------------
+        tqdm.write(
+            f"[GPU{rank}] --- batch done: {done_count}/{len(my_items)} questions | "
+            f"Pass@1 so far: {pass1_count}/{done_count} "
+            f"({pass1_count / done_count * 100:.1f}%) | "
+            f"Pass@{MAX_ATTEMPTS} so far: {correct_count}/{done_count} "
+            f"({correct_count / done_count * 100:.1f}%) ---"
         )
 
-    # --------------------------------------------------------
-    # Decode each generated answer
-    # --------------------------------------------------------
+    gen_time = time.time() - gen_start
 
-    generated_texts = []
-
-    for i in range(len(batch_items)):
-
-        generated_ids = outputs[i][input_length:]
-
-        text = tokenizer.decode(
-            generated_ids,
-            skip_special_tokens=True,
-        )
-
-        generated_texts.append(text)
-
-    return generated_texts
+    with open(os.path.join(out_dir, f"results_rank{rank}.pkl"), "wb") as f:
+        pickle.dump({"results": results, "gen_time": gen_time}, f)
 
 
 # ============================================================
-# 13. EVALUATION LOOP
+# 5. MAIN
 # ============================================================
 
-print("=" * 60)
-print("STARTING EVALUATION")
-print(f"Model (base)   : {base_model_id}")
-print(f"Adapter        : {adapter_id}")
-print(f"Dataset        : GSM8K (seed={SEED})")
-print(f"Questions      : {total_predictions}")
-print(f"Batch size     : {BATCH_SIZE}")
-print(f"Max attempts   : {MAX_ATTEMPTS}")
-print(f"Max new tokens : {MAX_NEW_TOKENS}")
-print("=" * 60)
-print()
+def main():
+    print("=" * 60)
+    print("GPU INFORMATION")
+    print("=" * 60)
+    if NUM_GPUS == 0:
+        raise RuntimeError("CUDA not available - this script needs at least one GPU.")
+    for g in range(NUM_GPUS):
+        print(
+            f"GPU {g}: {torch.cuda.get_device_name(g)} | "
+            f"{torch.cuda.get_device_properties(g).total_memory / 1024**3:.2f} GB"
+        )
+    print()
 
+    # ---------------- data ----------------
+    print("Loading GSM8K...")
+    dataset = load_dataset("openai/gsm8k", "main", split="test")
+    print(f"Original dataset size: {len(dataset)}")
 
-# ------------------------------------------------------------
-# Process questions in batches
-# ------------------------------------------------------------
+    sample_size = min(SAMPLE_SIZE, len(dataset))
+    sample_dataset = dataset.shuffle(seed=SEED).select(range(sample_size))
+    print(f"Evaluating {len(sample_dataset)} questions (seed={SEED}).")
+    print()
 
-for batch_start in tqdm(
-    range(0, total_predictions, BATCH_SIZE),
-    desc="Evaluating"
-):
+    total_predictions = len(sample_dataset)
 
-    batch_end = min(
-        batch_start + BATCH_SIZE,
-        total_predictions
-    )
+    # ---------------- sort by prompt length, shard across GPUs ----------------
+    tokenizer = AutoTokenizer.from_pretrained(base_model_id)
 
-    batch_items = [
-        sample_dataset[i]
-        for i in range(batch_start, batch_end)
+    # (original_index, question, ground-truth final answer)
+    items = [
+        (
+            i,
+            sample_dataset[i]["question"],
+            parse_gsm8k_solution(sample_dataset[i]["answer"])[1],
+        )
+        for i in range(total_predictions)
     ]
 
-    batch_size_actual = len(batch_items)
-
-    # Store information for each question
-    batch_results = []
-
-    for item in batch_items:
-
-        actual_solution, actual_answer = parse_gsm8k_solution(
-            item["answer"]
+    def prompt_length(question):
+        return len(
+            tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": question},
+                ],
+                tokenize=True,
+                add_generation_prompt=True,
+            )
         )
 
-        batch_results.append({
-            "question": item["question"],
-            "actual_answer": actual_answer,
-            "actual_solution": actual_solution,
+    # Longest first: any OOM shows up immediately, and padding stays minimal.
+    items.sort(key=lambda x: prompt_length(x[1]), reverse=True)
 
-            "is_correct": False,
-            "attempts_used": 0,
+    num_workers = max(1, min(NUM_GPUS, total_predictions))
+    shards = [items[r::num_workers] for r in range(num_workers)]   # interleaved = balanced
 
-            "attempt_answers": [],
-            "attempt_solutions": [],
-        })
+    adapter_line = f"{adapter_id} (merged)" if USE_ADAPTER else "NONE (base model only)"
 
+    print("=" * 60)
+    print("STARTING EVALUATION")
+    print(f"Model (base)   : {base_model_id}")
+    print(f"Adapter        : {adapter_line}")
+    print(f"Dataset        : GSM8K (seed={SEED})")
+    print(f"Questions      : {total_predictions}")
+    print(f"GPUs used      : {num_workers}")
+    print(f"Batch size     : {BATCH_SIZE} questions x {MAX_ATTEMPTS} attempts")
+    print(f"Max new tokens : {MAX_NEW_TOKENS}")
+    print(f"Early stop     : {EARLY_STOP_ON_BOXED}")
+    print("=" * 60)
+    print()
 
-    # ========================================================
-    # ATTEMPTS
-    # ========================================================
+    out_dir = f"_eval_tmp_{MODEL_TAG}"   # separate folder so base/grpo runs don't clash
+    os.makedirs(out_dir, exist_ok=True)
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    start_time = time.time()
 
-        # ----------------------------------------------------
-        # Only generate for questions that aren't solved yet
-        # ----------------------------------------------------
+    from concurrent.futures import ThreadPoolExecutor
 
-        active_indices = [
-            i
-            for i, result in enumerate(batch_results)
-            if not result["is_correct"]
-        ]
+    if num_workers == 1:
+        worker(0, 1, shards, out_dir)
+    else:
+        with ThreadPoolExecutor(max_workers=num_workers) as ex:
+            futures = [
+                ex.submit(worker, r, num_workers, shards, out_dir)
+                for r in range(num_workers)
+            ]
+            for f in futures:
+                f.result()   # re-raises any error from a worker thread
 
-        if not active_indices:
-            break
+    elapsed_time = time.time() - start_time
 
-        active_items = [
-            batch_items[i]
-            for i in active_indices
-        ]
+    # ---------------- gather ----------------
+    all_results = {}
+    gen_times = []
+    for r in range(num_workers):
+        with open(os.path.join(out_dir, f"results_rank{r}.pkl"), "rb") as f:
+            data = pickle.load(f)
+        all_results.update(data["results"])
+        gen_times.append(data["gen_time"])
 
-        # ----------------------------------------------------
-        # Generate
-        # ----------------------------------------------------
+    # ---------------- scoring + CSV ----------------
+    fieldnames = [
+        "question_number",
+        "question",
+        "actual_answer",
+        "actual_solution",
+        "our_answer",
+        "our_solution",
+        "correct_or_not",
+        "attempts_used",
+        "all_attempts_answers",
+    ]
 
-        generated_texts = generate_batch(
-            active_items
-        )
+    correct_pass1 = 0
+    correct_pass_k = 0
+    failed_extractions = 0
+    total_generation_tokens = 0
 
-        # ----------------------------------------------------
-        # Process generations
-        # ----------------------------------------------------
+    print()
+    print("=" * 60)
+    print("FINAL RESULTS (in original question order)")
+    print("=" * 60)
 
-        for local_idx, generated_text in enumerate(
-            generated_texts
-        ):
+    with open(CSV_FILENAME, mode="w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
 
-            result_idx = active_indices[local_idx]
+        for idx in range(total_predictions):
+            item = sample_dataset[idx]
+            question_number = idx + 1
 
-            result = batch_results[result_idx]
+            actual_solution, actual_answer = parse_gsm8k_solution(item["answer"])
 
-            result["attempts_used"] = attempt
+            res = all_results[idx]
+            attempt_texts = res["texts"]
+            attempt_answers = [extract_model_answer(t) for t in attempt_texts]
+            total_generation_tokens += sum(res["token_counts"])
 
-            answer = extract_model_answer(
-                generated_text
-            )
+            # First correct attempt (mimics the original retry loop)
+            first_correct = None
+            for a_idx, ans in enumerate(attempt_answers):
+                if ans is not None and ans == actual_answer:
+                    first_correct = a_idx
+                    break
 
-            result["attempt_answers"].append(
-                str(answer)
-            )
+            is_correct = first_correct is not None
 
-            result["attempt_solutions"].append(
-                generated_text
-            )
-
-            # Count generated tokens
-            total_generation_tokens += len(
-                tokenizer.encode(
-                    generated_text,
-                    add_special_tokens=False
-                )
-            )
-
-            # ------------------------------------------------
-            # Check answer (compare as integers)
-            # ------------------------------------------------
-
-            if answers_match(answer, result["actual_answer"]):
-
-                result["is_correct"] = True
-
-                if attempt == 1:
+            if is_correct:
+                attempts_used = first_correct + 1
+                shown_idx = first_correct
+                correct_pass_k += 1
+                if first_correct == 0:
                     correct_pass1 += 1
+            else:
+                attempts_used = len(attempt_answers)
+                shown_idx = len(attempt_answers) - 1
+                if attempt_answers[-1] is None:
+                    failed_extractions += 1
 
-                correct_pass_at_3 += 1
+            reported_answers = [str(a) for a in attempt_answers[:attempts_used]]
+            shown_answer = attempt_answers[shown_idx]
+            shown_solution = attempt_texts[shown_idx]
 
-    # ========================================================
-    # SAVE RESULTS
-    # ========================================================
-
-    for local_idx, result in enumerate(batch_results):
-
-        question_number = (
-            batch_start + local_idx + 1
-        )
-
-        if not result["is_correct"]:
-
-            if (
-                len(result["attempt_answers"]) > 0
-                and result["attempt_answers"][-1] == "None"
-            ):
-                failed_extractions += 1
-
-        # Last attempt's solution/answer
-        if result["attempt_solutions"]:
-            last_solution = result["attempt_solutions"][-1]
-        else:
-            last_solution = ""
-
-        if result["attempt_answers"]:
-
-            last_answer_raw = result["attempt_answers"][-1]
-
-            last_answer = (
-                None
-                if last_answer_raw == "None"
-                else last_answer_raw
+            verdict = (
+                f"CORRECT (Attempt {attempts_used})" if is_correct else "INCORRECT"
             )
 
-        else:
-            last_answer = None
+            print(
+                f"[{question_number}/{total_predictions}] "
+                f"Real: {actual_answer} | "
+                f"Final: {shown_answer} | "
+                f"Tries: {reported_answers} | "
+                f"{verdict}"
+            )
 
-        verdict = (
-            f"CORRECT "
-            f"(Attempt {result['attempts_used']})"
-            if result["is_correct"]
-            else "INCORRECT"
-        )
+            writer.writerow({
+                "question_number": question_number,
+                "question": item["question"],
+                "actual_answer": actual_answer,
+                "actual_solution": actual_solution,
+                "our_answer": shown_answer if shown_answer is not None else "N/A",
+                "our_solution": shown_solution,
+                "correct_or_not": is_correct,
+                "attempts_used": attempts_used,
+                "all_attempts_answers": " | ".join(reported_answers),
+            })
 
-        print(
-            f"[{question_number}/{total_predictions}] "
-            f"Real: {result['actual_answer']} | "
-            f"Final: {last_answer} | "
-            f"Tries: {result['attempt_answers']} | "
-            f"{verdict}"
-        )
-
-        writer.writerow({
-            "question_number": question_number,
-            "question": result["question"],
-            "actual_answer": result["actual_answer"],
-            "actual_solution": result["actual_solution"],
-            "our_answer": (
-                last_answer
-                if last_answer is not None
-                else "N/A"
-            ),
-            "our_solution": last_solution,
-            "correct_or_not": result["is_correct"],
-            "attempts_used": result["attempts_used"],
-            "all_attempts_answers": " | ".join(
-                result["attempt_answers"]
-            ),
-        })
-
-    csv_file.flush()
-
-
-csv_file.close()
-
-elapsed_time = time.time() - start_time
-
-pass1_acc = (
-    correct_pass1 / total_predictions * 100
-)
-
-pass3_acc = (
-    correct_pass_at_3 / total_predictions * 100
-)
-
-questions_per_second = (
-    total_predictions / elapsed_time
-    if elapsed_time > 0
-    else 0
-)
-
-print()
-print("=" * 60)
-print("GRPO MODEL EVALUATION SUMMARY (GSM8K)")
-print("=" * 60)
-
-print(
-    f"Model (base)             : "
-    f"{base_model_id}"
-)
-
-print(
-    f"Adapter                  : "
-    f"{adapter_id}"
-)
-
-print(
-    f"Dataset                  : "
-    f"GSM8K (seed={SEED}, n={SAMPLE_SIZE})"
-)
-
-print(
-    f"Total Evaluated          : "
-    f"{total_predictions}"
-)
-
-print(
-    f"First-Attempt (Pass@1)   : "
-    f"{correct_pass1} "
-    f"({pass1_acc:.2f}%)"
-)
-
-print(
-    f"Any-of-3 (Pass@3)        : "
-    f"{correct_pass_at_3} "
-    f"({pass3_acc:.2f}%)"
-)
-
-print(
-    f"Failed Extractions       : "
-    f"{failed_extractions}"
-)
-
-print(
-    f"Total Time               : "
-    f"{elapsed_time / 60:.2f} minutes"
-)
-
-print(
-    f"Questions / Second       : "
-    f"{questions_per_second:.4f}"
-)
-
-print(
-    f"Generated Tokens         : "
-    f"{total_generation_tokens:,}"
-)
-
-if elapsed_time > 0:
-
-    print(
-        f"Generated Tokens / Sec   : "
-        f"{total_generation_tokens / elapsed_time:.2f}"
+    # ---------------- summary ----------------
+    pass1_acc = correct_pass1 / total_predictions * 100
+    passk_acc = correct_pass_k / total_predictions * 100
+    questions_per_second = (
+        total_predictions / elapsed_time if elapsed_time > 0 else 0
     )
 
-print(
-    f"Saved Results            : "
-    f"{CSV_FILENAME}"
-)
-
-print("=" * 60)
+    print()
+    print("=" * 60)
+    print(f"{MODEL_TAG.upper()} MODEL EVALUATION SUMMARY (GSM8K, fast HF)")
+    print("=" * 60)
+    print(f"Model (base)             : {base_model_id}")
+    print(f"Adapter                  : {adapter_line}")
+    print(f"Dataset                  : GSM8K (seed={SEED}, n={SAMPLE_SIZE})")
+    print(f"Total Evaluated          : {total_predictions}")
+    print(f"GPUs used                : {num_workers}")
+    print(f"First-Attempt (Pass@1)   : {correct_pass1} ({pass1_acc:.2f}%)")
+    print(f"Any-of-{MAX_ATTEMPTS} (Pass@{MAX_ATTEMPTS})        : {correct_pass_k} ({passk_acc:.2f}%)")
+    print(f"Failed Extractions       : {failed_extractions}")
+    print(f"Total Time (incl. load)  : {elapsed_time / 60:.2f} minutes")
+    print(f"Generation Time (max GPU): {max(gen_times) / 60:.2f} minutes")
+    print(f"Questions / Second       : {questions_per_second:.4f}")
+    print(f"Generated Tokens         : {total_generation_tokens:,}")
+    if max(gen_times) > 0:
+        print(f"Generated Tokens / Sec   : {total_generation_tokens / max(gen_times):.2f}")
+    print(f"Saved Results            : {CSV_FILENAME}")
+    print("=" * 60)
