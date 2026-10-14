@@ -38,7 +38,7 @@ adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-01-berta"
 
 # False -> evaluate ONLY the base model (no adapter loaded)
 # True  -> evaluate base model + GRPO LoRA adapter
-USE_ADAPTER = True
+USE_ADAPTER = False
 
 MODEL_TAG = "grpo" if USE_ADAPTER else "base"
 CSV_FILENAME = f"gsm8k_{MODEL_TAG}_evaluation_results.csv"
@@ -127,7 +127,7 @@ def to_number(s):
     return None
 
 
-def is_correct(pred, gt):
+def answers_match(pred, gt):
     """True if the predicted answer equals the ground truth numerically."""
     if pred is None or gt is None:
         return False
@@ -303,7 +303,7 @@ def worker(rank, num_workers, shards, out_dir):
             # ---------------- live per-question log ----------------
             answers = [extract_model_answer(t) for t in texts]
             first_correct = next(
-                (k for k, ans in enumerate(answers) if is_correct(ans, actual)),
+                (k for k, ans in enumerate(answers) if answers_match(ans, actual)),
                 None,
             )
 
@@ -484,7 +484,7 @@ def main():
             # First correct attempt (mimics the original retry loop)
             first_correct = None
             for a_idx, ans in enumerate(attempt_answers):
-                if is_correct(ans, actual_answer):
+                if answers_match(ans, actual_answer):
                     first_correct = a_idx
                     break
 
@@ -557,5 +557,3 @@ def main():
         print(f"Generated Tokens / Sec   : {total_generation_tokens / max(gen_times):.2f}")
     print(f"Saved Results            : {CSV_FILENAME}")
     print("=" * 60)
-
-main()
