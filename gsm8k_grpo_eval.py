@@ -38,7 +38,7 @@ adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-01-berta"
 
 # False -> evaluate ONLY the base model (no adapter loaded)
 # True  -> evaluate base model + GRPO LoRA adapter
-USE_ADAPTER = False
+USE_ADAPTER = True
 
 MODEL_TAG = "grpo" if USE_ADAPTER else "base"
 CSV_FILENAME = f"gsm8k_{MODEL_TAG}_evaluation_results.csv"
@@ -85,6 +85,61 @@ def extract_model_answer(text):
     if matches:
         return matches[-1].strip().replace(",", "")
     return None
+
+
+def to_number(s):
+    """
+    Turn a model answer into a float if it is really just a number, tolerating
+    formatting: $, \\$, %, \\%, commas, \\text{units}, trailing words, 33.00,
+    simple fractions like 3/4 or \\frac{3}{4}. Returns None if not numeric.
+    """
+    if s is None:
+        return None
+
+    s = str(s).strip()
+    s = re.sub(r"\\(?:text|mbox|textbf|mathrm)\{([^{}]*)\}", r"\1", s)
+    for junk in ["\\$", "$", "\\%", "%", "\\!", "\\,", "\\ ", "\\left", "\\right"]:
+        s = s.replace(junk, "")
+    s = s.replace("dfrac", "frac").replace(",", "").strip()
+
+    # \frac{a}{b}
+    m = re.fullmatch(r"(-?)\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s.replace(" ", ""))
+    if m:
+        try:
+            val = float(m.group(2)) / float(m.group(3))
+            return -val if m.group(1) == "-" else val
+        except ZeroDivisionError:
+            return None
+
+    # a/b
+    m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", s)
+    if m:
+        try:
+            return float(m.group(1)) / float(m.group(2))
+        except ZeroDivisionError:
+            return None
+
+    # exactly one number, optionally surrounded by units/words ("18 dollars")
+    nums = re.findall(r"-?\d+(?:\.\d+)?", s)
+    if len(nums) == 1:
+        return float(nums[0])
+
+    return None
+
+
+def is_correct(pred, gt):
+    """True if the predicted answer equals the ground truth numerically."""
+    if pred is None or gt is None:
+        return False
+
+    if pred == gt:
+        return True
+
+    pf, gf = to_number(pred), to_number(gt)
+    if pf is not None and gf is not None:
+        return abs(pf - gf) <= 1e-6 * max(1.0, abs(gf))
+
+    return False
 
 
 # ============================================================
@@ -248,7 +303,7 @@ def worker(rank, num_workers, shards, out_dir):
             # ---------------- live per-question log ----------------
             answers = [extract_model_answer(t) for t in texts]
             first_correct = next(
-                (k for k, ans in enumerate(answers) if ans is not None and ans == actual),
+                (k for k, ans in enumerate(answers) if is_correct(ans, actual)),
                 None,
             )
 
@@ -429,7 +484,7 @@ def main():
             # First correct attempt (mimics the original retry loop)
             first_correct = None
             for a_idx, ans in enumerate(attempt_answers):
-                if ans is not None and ans == actual_answer:
+                if is_correct(ans, actual_answer):
                     first_correct = a_idx
                     break
 
@@ -502,3 +557,5 @@ def main():
         print(f"Generated Tokens / Sec   : {total_generation_tokens / max(gen_times):.2f}")
     print(f"Saved Results            : {CSV_FILENAME}")
     print("=" * 60)
+
+main()
