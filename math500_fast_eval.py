@@ -1,37 +1,32 @@
 """
-Faster HF-transformers MATH-500 evaluation (samples SAMPLE_SIZE problems).
-Works for the base model alone or the base model + GRPO LoRA adapter,
-controlled by USE_ADAPTER below.
+vLLM MATH-500 evaluation. Works for the base model alone or the base model + GRPO
+LoRA adapter, controlled by USE_ADAPTER below.
 
-Same speedups as the GSM8K script:
-  1. LoRA adapter (if used) merged into the base weights
-  2. Prompts sorted by length (less padding)
-  3. All attempts generated together with num_return_sequences
-  4. Per-sequence early stop once a final \\boxed{...} appears after </think>
-  5. Data parallelism: one thread + full model copy per GPU (e.g. Kaggle T4 x2)
-  6. Live per-question logs after every batch
+Install first:   pip install vllm peft datasets
+Optional:        pip install math-verify    (symbolic answer equivalence fallback)
 
-MATH-500 answers are LaTeX expressions, so this version uses:
-  - brace-balanced \\boxed{...} extraction (handles \\frac{a}{b}, nested braces)
-  - answer normalization + numeric fallback for equivalence checking
+Same pipeline as the GSM8K script (vLLM engine, merged LoRA cached on disk,
+chunked generation with live logs, pass@1 / pass@k, CSV output), with these
+MATH-500-specific changes:
+  1. Dataset: HuggingFaceH4/MATH-500 (test, 500 problems). Ground truth comes
+     from the `answer` column (a LaTeX string), not from parsing "####".
+  2. \\boxed{...} extraction uses brace matching, so arbitrarily nested answers
+     like \\boxed{\\left( 3, \\frac{\\pi}{2} \\right)} are captured fully.
+  3. Answer matching: MATH-style string normalisation (\\dfrac -> \\frac,
+     \\left/\\right, \\text{}, units, degrees, $, spaces, ...), then numeric
+     comparison, then (if installed) math-verify as a symbolic fallback.
+  4. CSV and summary also carry subject / level, with accuracy breakdowns.
 """
 
 import csv
+import gc
 import os
-import pickle
 import re
 import time
 from collections import defaultdict
 
-import torch
 from datasets import load_dataset
-from tqdm import tqdm
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    StoppingCriteria,
-    StoppingCriteriaList,
-)
+from transformers import AutoTokenizer
 
 
 # ============================================================
@@ -39,34 +34,37 @@ from transformers import (
 # ============================================================
 
 base_model_id = "AryanK123/Llama-3.2-1B-Instruct_SFT_Math-220kv00.04"
-adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-01-berta"
+adapter_id = "AryanK123/Llama-3.2-1B-GRPO-DeepMath-01-base"
 
 # False -> evaluate ONLY the base model (no adapter loaded)
 # True  -> evaluate base model + GRPO LoRA adapter
-USE_ADAPTER = False
+USE_ADAPTER = True
 
 MODEL_TAG = "grpo" if USE_ADAPTER else "base"
-CSV_FILENAME = f"math500_{MODEL_TAG}_evaluation_results.csv"
+CSV_FILENAME = f"math500_{MODEL_TAG}_evaluations_results.csv"
+MERGED_DIR = f"_merged_{MODEL_TAG}_model"   # cache for the merged GRPO weights
 
 DATASET_ID = "HuggingFaceH4/MATH-500"
-DATASET_SPLIT = "test"
-
-# Only sample problems whose reference `solution` text is shorter than this
-# many tokens (measured with the model's tokenizer).
-MAX_SOLUTION_TOKENS = 4096
 
 MAX_NEW_TOKENS = 4096
-MAX_ATTEMPTS = 2          # samples per problem (pass@MAX_ATTEMPTS)
-BATCH_SIZE = 4            # problems per batch (x MAX_ATTEMPTS sequences)
+MAX_ATTEMPTS = 2          # samples per question (pass@MAX_ATTEMPTS)
 TEMPERATURE = 0.7
+TOP_P = 0.9
 SEED = 42
-SAMPLE_SIZE = 100
+SAMPLE_SIZE = 500         # MATH-500 has exactly 500 problems
 
-NUM_GPUS = torch.cuda.device_count()   # set to 1 to force single-GPU
+CHUNK_SIZE = 100          # questions per vLLM call (live logs after each chunk).
+                          # Set >= SAMPLE_SIZE for max throughput (logs only at end).
 
-EARLY_STOP_ON_BOXED = True    # stop a sequence once \boxed{...} appears after </think>
-STOP_CHECK_EVERY = 4          # check stop condition every N generated tokens
-STOP_TAIL_TOKENS = 256        # how many trailing generated tokens to inspect
+# Use math-verify (if installed) as a last-resort symbolic equivalence check
+# after string / numeric matching fails. Slightly more lenient than strict match.
+USE_MATH_VERIFY = True
+
+# vLLM engine settings
+DTYPE = "float16"         # T4/V100 need float16; use "bfloat16" on A100/L4/H100
+TENSOR_PARALLEL = 1
+GPU_MEM_UTIL = 0.9
+MAX_MODEL_LEN = MAX_NEW_TOKENS + 1024     # prompt + generation budget
 
 SYSTEM_PROMPT = (
     "You are a mathematical reasoning assistant. First, think through your steps "
@@ -76,288 +74,302 @@ SYSTEM_PROMPT = (
 
 
 # ============================================================
-# 2. ANSWER EXTRACTION + NORMALIZATION
+# 2. ANSWER PARSING
 # ============================================================
 
-BOXED_TOKEN = "\\boxed{"
-
-
-def extract_all_boxed(text):
-    """Return contents of every COMPLETE \\boxed{...} in text (brace-balanced)."""
-    results = []
-    start = 0
-    while True:
-        i = text.find(BOXED_TOKEN, start)
-        if i == -1:
-            break
-        j = i + len(BOXED_TOKEN)
-        depth = 1
-        while j < len(text) and depth > 0:
-            c = text[j]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-            j += 1
-        if depth == 0:
-            results.append(text[i + len(BOXED_TOKEN) : j - 1])
-        start = i + len(BOXED_TOKEN)
-    return results
-
-
 def extract_model_answer(text):
-    """Last complete \\boxed{...} answer, or None."""
-    boxed = extract_all_boxed(text)
-    return boxed[-1].strip() if boxed else None
-
-
-def normalize_answer(s):
-    """Light LaTeX normalization so equivalent answers compare equal."""
-    if s is None:
+    """
+    Extract the content of the LAST \\boxed{...} (or \\fbox{...}), matching
+    braces properly so nested LaTeX is captured in full.
+    """
+    if text is None:
         return None
 
-    s = str(s).strip()
-
-    # drop a trailing unit written as \text{ cm }, \mbox{ units } after a number
-    m = re.match(r"^(.*?\d.*?)\s*\\(?:text|mbox)\{\s*[A-Za-z .^/0-9]+\}\s*(\^\d)?$", s)
-    if m:
-        s = m.group(1)
-
-    s = s.replace("\n", "")
-    for junk in ["\\!", "\\,", "\\;", "\\:", "\\ ", "\\left", "\\right", "\\displaystyle"]:
-        s = s.replace(junk, "")
-    s = s.replace("dfrac", "frac").replace("tfrac", "frac")
-    s = s.replace("^\\circ", "").replace("^{\\circ}", "").replace("°", "")
-    s = s.replace("\\$", "").replace("$", "")
-    s = s.replace("\\%", "").replace("%", "")
-
-    # unwrap \text{...}, \mbox{...}, \textbf{...}
-    s = re.sub(r"\\(?:text|mbox|textbf|mathrm)\{([^{}]*)\}", r"\1", s)
-
-    # "x = 5" -> "5" (single equals only)
-    if s.count("=") == 1 and re.match(r"^[A-Za-z]\w*\s*=", s):
-        s = s.split("=")[1]
-
-    s = s.strip()
-
-    # thousands separators: 1,000 -> 1000 (only for plain numbers)
-    if re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?", s):
-        s = s.replace(",", "")
-
-    # \frac12 -> \frac{1}{2},  \sqrt2 -> \sqrt{2}
-    s = re.sub(r"\\frac(\d)(\d)", r"\\frac{\1}{\2}", s)
-    s = re.sub(r"\\sqrt(\w)", r"\\sqrt{\1}", s)
-
-    # a/b -> \frac{a}{b} for plain integers
-    m = re.fullmatch(r"(-?\d+)/(\d+)", s)
-    if m:
-        s = f"\\frac{{{m.group(1)}}}{{{m.group(2)}}}"
-
-    s = s.replace(" ", "")
-    s = s.rstrip(".")
-
-    if s.startswith("."):
-        s = "0" + s
-
-    return s
-
-
-def to_float(s):
-    """Parse plain numbers and simple \\frac{a}{b} (optionally negative)."""
-    if s is None:
+    idx = max(text.rfind("\\boxed"), text.rfind("\\fbox"))
+    if idx < 0:
         return None
+
+    # "\boxed 5" style (no braces)
+    after = text[idx:]
+    if after.startswith("\\boxed "):
+        return after[len("\\boxed "):].split("$")[0].strip() or None
+
+    brace_start = text.find("{", idx)
+    if brace_start < 0:
+        return None
+
+    depth = 0
+    for j in range(brace_start, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_start + 1:j].strip()
+
+    return None  # unbalanced braces (e.g. generation cut off mid-answer)
+
+
+# ---- MATH-style normalisation (after Hendrycks et al.) ----
+
+def _fix_fracs(string):
+    substrs = string.split("\\frac")
+    new_str = substrs[0]
+    for substr in substrs[1:]:
+        new_str += "\\frac"
+        if len(substr) > 0 and substr[0] == "{":
+            new_str += substr
+        else:
+            if len(substr) < 2:
+                return string
+            a, b = substr[0], substr[1]
+            if b != "{":
+                new_str += "{" + a + "}{" + b + "}" + substr[2:]
+            else:
+                new_str += "{" + a + "}" + b + substr[2:]
+    return new_str
+
+
+def _fix_a_slash_b(string):
+    parts = string.split("/")
+    if len(parts) != 2:
+        return string
     try:
-        return float(s)
+        a, b = int(parts[0]), int(parts[1])
+        return "\\frac{" + str(a) + "}{" + str(b) + "}"
     except ValueError:
-        pass
+        return string
+
+
+def _fix_sqrt(string):
+    return re.sub(r"\\sqrt(\w)", r"\\sqrt{\1}", string)
+
+
+def _remove_right_units(string):
+    if "\\text{ " in string:
+        return string.split("\\text{ ")[0]
+    return string
+
+
+def normalize_answer(string):
+    if string is None:
+        return None
+
+    string = str(string).strip()
+    string = string.replace("\n", "").replace("\\!", "")
+    string = string.replace("\\\\", "\\")
+    string = string.replace("tfrac", "frac").replace("dfrac", "frac")
+    string = string.replace("\\left", "").replace("\\right", "")
+    string = string.replace("^{\\circ}", "").replace("^\\circ", "")
+    string = string.replace("\\$", "").replace("$", "")
+    string = _remove_right_units(string)
+    string = string.replace("\\%", "").replace("%", "")
+    string = re.sub(r"\\(?:text|mbox|textbf|mathrm|mathbf)\{([^{}]*)\}", r"\1", string)
+    string = string.replace(" .", " 0.").replace("{.", "{0.")
+    if string.startswith("."):
+        string = "0" + string
+
+    # "x = 5" -> "5" (only for short left-hand sides like x, y, k)
+    if len(string.split("=")) == 2 and len(string.split("=")[0].strip()) <= 2:
+        string = string.split("=")[1]
+
+    string = _fix_sqrt(string)
+    string = string.replace(" ", "")
+    string = _fix_fracs(string)
+    if string == "0.5":
+        string = "\\frac{1}{2}"
+    string = _fix_a_slash_b(string)
+
+    # thousands separators: 1,000 -> 1000 (leaves tuples like (1,2) alone)
+    string = re.sub(r"(\d),(\d{3})(?!\d)", r"\1\2", string)
+    string = string.rstrip(".")
+    return string
+
+
+def to_number(s):
+    """Float if the (normalised) string is a plain number / simple fraction, else None."""
+    if s is None:
+        return None
+    s = normalize_answer(s)
+
     m = re.fullmatch(r"(-?)\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
     if m:
         try:
             val = float(m.group(2)) / float(m.group(3))
             return -val if m.group(1) == "-" else val
-        except (ValueError, ZeroDivisionError):
+        except ZeroDivisionError:
             return None
+
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        return float(s)
+
     return None
 
 
-def is_equiv(pred, gt):
-    """True if predicted and ground-truth answers are equivalent."""
+_math_verify = None
+if USE_MATH_VERIFY:
+    try:
+        from math_verify import parse as _mv_parse, verify as _mv_verify
+        _math_verify = (_mv_parse, _mv_verify)
+    except ImportError:
+        print("math-verify not installed; using string/numeric matching only "
+              "(pip install math-verify to enable the symbolic fallback).")
+
+
+def answers_match(pred, gt):
+    """True if the predicted answer equals the ground truth."""
     if pred is None or gt is None:
         return False
 
-    p, g = normalize_answer(pred), normalize_answer(gt)
-    if p == g:
+    if pred.strip() == gt.strip():
         return True
 
-    pf, gf = to_float(p), to_float(g)
+    np_, ng = normalize_answer(pred), normalize_answer(gt)
+    if np_ == ng:
+        return True
+
+    pf, gf = to_number(pred), to_number(gt)
     if pf is not None and gf is not None:
         return abs(pf - gf) <= 1e-6 * max(1.0, abs(gf))
+
+    if _math_verify is not None:
+        parse, verify = _math_verify
+        try:
+            return bool(verify(parse(f"${gt}$"), parse(f"${pred}$")))
+        except Exception:
+            return False
 
     return False
 
 
 # ============================================================
-# 3. EARLY-STOP CRITERIA
+# 3. MODEL PREP (merge LoRA once, on CPU, cache to disk)
 # ============================================================
 
-class BoxedAfterThinkStop(StoppingCriteria):
-    """
-    Marks a sequence as finished once its generated text contains a complete
-    \\boxed{...} located after a closing </think>. Only generated tokens are
-    inspected (the system prompt itself mentions </think>).
+def prepare_model_path():
+    """Return the model path/id vLLM should load."""
+    if not USE_ADAPTER:
+        return base_model_id
 
-    If the model never emits </think> this never fires, so it can only cost
-    time, never change an answer.
-    """
+    if os.path.isdir(MERGED_DIR) and os.path.exists(os.path.join(MERGED_DIR, "config.json")):
+        print(f"Using cached merged model in {MERGED_DIR}")
+        return MERGED_DIR
 
-    def __init__(self, tokenizer, prompt_len, check_every, tail_tokens):
-        self.tokenizer = tokenizer
-        self.prompt_len = prompt_len
-        self.check_every = check_every
-        self.tail_tokens = tail_tokens
-        self.done = None
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM
 
-    def __call__(self, input_ids, scores, **kwargs):
-        batch = input_ids.shape[0]
+    print("Merging GRPO adapter into base weights (one-time, on CPU)...")
+    model = AutoModelForCausalLM.from_pretrained(base_model_id, torch_dtype=torch.float32)
+    model = PeftModel.from_pretrained(model, adapter_id)
+    model = model.merge_and_unload()
+    model = model.to(torch.float16 if DTYPE == "float16" else torch.bfloat16)
+    model.save_pretrained(MERGED_DIR)
+    AutoTokenizer.from_pretrained(base_model_id).save_pretrained(MERGED_DIR)
 
-        if self.done is None:
-            self.done = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
-
-        gen_len = input_ids.shape[1] - self.prompt_len
-
-        if gen_len > 0 and gen_len % self.check_every == 0:
-            start = max(self.prompt_len, input_ids.shape[1] - self.tail_tokens)
-            tails = self.tokenizer.batch_decode(
-                input_ids[:, start:], skip_special_tokens=True
-            )
-            for i, tail in enumerate(tails):
-                if self.done[i]:
-                    continue
-                idx = tail.rfind("</think>")
-                if idx != -1 and extract_all_boxed(tail[idx:]):
-                    self.done[i] = True
-
-        return self.done.clone()
+    del model
+    gc.collect()
+    print(f"Merged model saved to {MERGED_DIR}")
+    return MERGED_DIR
 
 
 # ============================================================
-# 4. WORKER (one per GPU)
+# 4. MAIN
 # ============================================================
 
-def worker(rank, num_workers, shards, out_dir):
-    device = f"cuda:{rank}"
-    torch.cuda.set_device(rank)
-    torch.manual_seed(SEED + rank)
+def main():
+    from vllm import LLM, SamplingParams
 
-    my_items = shards[rank]  # list of (original_index, problem, actual_answer, level)
+    # ---------------- data ----------------
+    print("Loading MATH-500...")
+    dataset = load_dataset(DATASET_ID, split="test")
+    print(f"Original dataset size: {len(dataset)}")
+
+    sample_size = min(SAMPLE_SIZE, len(dataset))
+    sample_dataset = dataset.shuffle(seed=SEED).select(range(sample_size))
+    print(f"Evaluating {len(sample_dataset)} problems (seed={SEED}).")
+    print()
+
+    total_predictions = len(sample_dataset)
+
+    # ---------------- model + prompts ----------------
+    model_path = prepare_model_path()
 
     tokenizer = AutoTokenizer.from_pretrained(base_model_id)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"
 
-    # bf16 on Ampere+, fp16 on T4/V100
-    use_bf16 = torch.cuda.get_device_capability(rank)[0] >= 8
-    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    def build_prompt_ids(question):
+        text = tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return tokenizer(text, add_special_tokens=False)["input_ids"]
 
-    if rank == 0:
-        print(f"Loading model on {num_workers} GPU(s), dtype={dtype}...")
+    prompt_ids = [build_prompt_ids(sample_dataset[i]["problem"]) for i in range(total_predictions)]
 
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model_id,
-        torch_dtype=dtype,
-        attn_implementation="sdpa",
-    ).to(device)
+    adapter_line = f"{adapter_id} (merged)" if USE_ADAPTER else "NONE (base model only)"
 
-    if USE_ADAPTER:
-        from peft import PeftModel
+    print("=" * 60)
+    print("STARTING EVALUATION (vLLM, MATH-500)")
+    print(f"Model (base)   : {base_model_id}")
+    print(f"Adapter        : {adapter_line}")
+    print(f"Loading from   : {model_path}")
+    print(f"Dataset        : {DATASET_ID} (seed={SEED})")
+    print(f"Questions      : {total_predictions}")
+    print(f"Attempts       : {MAX_ATTEMPTS} per question")
+    print(f"Max new tokens : {MAX_NEW_TOKENS}")
+    print(f"Chunk size     : {CHUNK_SIZE} questions")
+    print(f"math-verify    : {'on' if _math_verify else 'off'}")
+    print("=" * 60)
+    print()
 
-        model = PeftModel.from_pretrained(model, adapter_id)
-        model = model.merge_and_unload()   # bake LoRA into the weights
+    start_time = time.time()
 
-    model.eval()
-    model.config.use_cache = True
+    llm = LLM(
+        model=model_path,
+        tokenizer=base_model_id,
+        dtype=DTYPE,
+        tensor_parallel_size=TENSOR_PARALLEL,
+        gpu_memory_utilization=GPU_MEM_UTIL,
+        max_model_len=MAX_MODEL_LEN,
+        seed=SEED,
+    )
+    load_time = time.time() - start_time
 
-    if rank == 0:
-        if USE_ADAPTER:
-            print("GRPO model loaded and adapter merged.")
-        else:
-            print("Base model loaded (no adapter).")
+    sampling_params = SamplingParams(
+        n=MAX_ATTEMPTS,
+        temperature=TEMPERATURE,
+        top_p=TOP_P,
+        max_tokens=MAX_NEW_TOKENS,
+    )
 
-    results = {}   # original_index -> {"texts": [...], "token_counts": [...]}
-
-    # live-accuracy counters for this GPU
+    # ---------------- generation (chunked, with live logs) ----------------
+    all_results = {}   # idx -> {"texts": [...], "token_counts": [...]}
     done_count = 0
     correct_count = 0
     pass1_count = 0
 
-    batch_ranges = range(0, len(my_items), BATCH_SIZE)
-    iterator = (
-        tqdm(batch_ranges, desc="Evaluating (GPU0)") if rank == 0 else batch_ranges
-    )
-
     gen_start = time.time()
 
-    for b in iterator:
-        batch = my_items[b : b + BATCH_SIZE]
+    for c in range(0, total_predictions, CHUNK_SIZE):
+        idxs = list(range(c, min(c + CHUNK_SIZE, total_predictions)))
+        requests = [{"prompt_token_ids": prompt_ids[i]} for i in idxs]
 
-        batch_messages = [
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": problem},
-            ]
-            for _, problem, _, _ in batch
-        ]
+        outputs = llm.generate(requests, sampling_params, use_tqdm=True)
 
-        inputs = tokenizer.apply_chat_template(
-            batch_messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            padding=True,
-            return_tensors="pt",
-            return_dict=True,
-        )
-        inputs = {k: v.to(device) for k, v in inputs.items()}
-        prompt_len = inputs["input_ids"].shape[1]
+        for i, out in zip(idxs, outputs):
+            comps = sorted(out.outputs, key=lambda o: o.index)
+            texts = [o.text for o in comps]
+            counts = [len(o.token_ids) for o in comps]
+            all_results[i] = {"texts": texts, "token_counts": counts}
 
-        stopping = None
-        if EARLY_STOP_ON_BOXED:
-            stopping = StoppingCriteriaList([
-                BoxedAfterThinkStop(
-                    tokenizer,
-                    prompt_len,
-                    STOP_CHECK_EVERY,
-                    STOP_TAIL_TOKENS,
-                )
-            ])
-
-        with torch.inference_mode():
-            outputs = model.generate(
-                **inputs,
-                max_new_tokens=MAX_NEW_TOKENS,
-                do_sample=True,
-                temperature=TEMPERATURE,
-                num_return_sequences=MAX_ATTEMPTS,
-                use_cache=True,
-                pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id,
-                stopping_criteria=stopping,
-            )
-
-        # outputs: (len(batch) * MAX_ATTEMPTS, seq_len); the attempts for
-        # prompt i are rows i*MAX_ATTEMPTS ... (i+1)*MAX_ATTEMPTS - 1
-        for i, (orig_idx, _, actual, level) in enumerate(batch):
-            texts, counts = [], []
-            for a in range(MAX_ATTEMPTS):
-                gen_ids = outputs[i * MAX_ATTEMPTS + a][prompt_len:]
-                counts.append(int((gen_ids != tokenizer.pad_token_id).sum().item()))
-                texts.append(tokenizer.decode(gen_ids, skip_special_tokens=True))
-            results[orig_idx] = {"texts": texts, "token_counts": counts}
-
-            # ---------------- live per-problem log ----------------
+            actual = sample_dataset[i]["answer"]
             answers = [extract_model_answer(t) for t in texts]
             first_correct = next(
-                (k for k, ans in enumerate(answers) if is_equiv(ans, actual)),
+                (k for k, ans in enumerate(answers) if answers_match(ans, actual)),
                 None,
             )
 
@@ -370,17 +382,10 @@ def worker(rank, num_workers, shards, out_dir):
                 verdict = "INCORRECT"
 
             done_count += 1
+            print(f"Q#{i + 1} | Real: {actual} | LLM tries: {answers} | {verdict}")
 
-            tqdm.write(
-                f"[GPU{rank}] Q#{orig_idx + 1} (L{level}) | "
-                f"Real: {actual} | "
-                f"LLM tries: {answers} | "
-                f"{verdict}"
-            )
-
-        # ---------------- per-batch running accuracy ----------------
-        tqdm.write(
-            f"[GPU{rank}] --- batch done: {done_count}/{len(my_items)} problems | "
+        print(
+            f"--- chunk done: {done_count}/{total_predictions} questions | "
             f"Pass@1 so far: {pass1_count}/{done_count} "
             f"({pass1_count / done_count * 100:.1f}%) | "
             f"Pass@{MAX_ATTEMPTS} so far: {correct_count}/{done_count} "
@@ -388,132 +393,7 @@ def worker(rank, num_workers, shards, out_dir):
         )
 
     gen_time = time.time() - gen_start
-
-    with open(os.path.join(out_dir, f"results_rank{rank}.pkl"), "wb") as f:
-        pickle.dump({"results": results, "gen_time": gen_time}, f)
-
-
-# ============================================================
-# 5. MAIN
-# ============================================================
-
-def main():
-    print("=" * 60)
-    print("GPU INFORMATION")
-    print("=" * 60)
-    if NUM_GPUS == 0:
-        raise RuntimeError("CUDA not available - this script needs at least one GPU.")
-    for g in range(NUM_GPUS):
-        print(
-            f"GPU {g}: {torch.cuda.get_device_name(g)} | "
-            f"{torch.cuda.get_device_properties(g).total_memory / 1024**3:.2f} GB"
-        )
-    print()
-
-    # ---------------- data ----------------
-    tokenizer = AutoTokenizer.from_pretrained(base_model_id)
-
-    print("Loading MATH-500...")
-    dataset = load_dataset(DATASET_ID, split=DATASET_SPLIT)
-    print(f"Original dataset size: {len(dataset)}")
-
-    # Keep only problems whose reference solution (the `solution` column)
-    # is shorter than MAX_SOLUTION_TOKENS tokens.
-    solution_lengths = [
-        len(ids)
-        for ids in tokenizer(dataset["solution"], add_special_tokens=False)["input_ids"]
-    ]
-    keep_indices = [
-        i for i, n in enumerate(solution_lengths) if n < MAX_SOLUTION_TOKENS
-    ]
-    dataset = dataset.select(keep_indices)
-    print(
-        f"After filtering (solution < {MAX_SOLUTION_TOKENS} tokens): "
-        f"{len(dataset)} problems remain "
-        f"(longest kept solution: {max(solution_lengths[i] for i in keep_indices)} tokens)"
-    )
-
-    sample_size = min(SAMPLE_SIZE, len(dataset))
-    sample_dataset = dataset.shuffle(seed=SEED).select(range(sample_size))
-    print(f"Evaluating {len(sample_dataset)} problems (seed={SEED}).")
-    print()
-
-    total_predictions = len(sample_dataset)
-
-    # ---------------- sort by prompt length, shard across GPUs ----------------
-
-    # (original_index, problem, ground-truth answer, level)
-    items = [
-        (
-            i,
-            sample_dataset[i]["problem"],
-            sample_dataset[i]["answer"],
-            sample_dataset[i]["level"],
-        )
-        for i in range(total_predictions)
-    ]
-
-    def prompt_length(problem):
-        return len(
-            tokenizer.apply_chat_template(
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": problem},
-                ],
-                tokenize=True,
-                add_generation_prompt=True,
-            )
-        )
-
-    # Longest first: any OOM shows up immediately, and padding stays minimal.
-    items.sort(key=lambda x: prompt_length(x[1]), reverse=True)
-
-    num_workers = max(1, min(NUM_GPUS, total_predictions))
-    shards = [items[r::num_workers] for r in range(num_workers)]   # interleaved = balanced
-
-    adapter_line = f"{adapter_id} (merged)" if USE_ADAPTER else "NONE (base model only)"
-
-    print("=" * 60)
-    print("STARTING EVALUATION")
-    print(f"Model (base)   : {base_model_id}")
-    print(f"Adapter        : {adapter_line}")
-    print(f"Dataset        : {DATASET_ID} (seed={SEED})")
-    print(f"Problems       : {total_predictions}")
-    print(f"GPUs used      : {num_workers}")
-    print(f"Batch size     : {BATCH_SIZE} problems x {MAX_ATTEMPTS} attempts")
-    print(f"Max new tokens : {MAX_NEW_TOKENS}")
-    print(f"Early stop     : {EARLY_STOP_ON_BOXED}")
-    print("=" * 60)
-    print()
-
-    out_dir = f"_eval_tmp_math500_{MODEL_TAG}"   # separate folder per run type
-    os.makedirs(out_dir, exist_ok=True)
-
-    start_time = time.time()
-
-    from concurrent.futures import ThreadPoolExecutor
-
-    if num_workers == 1:
-        worker(0, 1, shards, out_dir)
-    else:
-        with ThreadPoolExecutor(max_workers=num_workers) as ex:
-            futures = [
-                ex.submit(worker, r, num_workers, shards, out_dir)
-                for r in range(num_workers)
-            ]
-            for f in futures:
-                f.result()   # re-raises any error from a worker thread
-
     elapsed_time = time.time() - start_time
-
-    # ---------------- gather ----------------
-    all_results = {}
-    gen_times = []
-    for r in range(num_workers):
-        with open(os.path.join(out_dir, f"results_rank{r}.pkl"), "rb") as f:
-            data = pickle.load(f)
-        all_results.update(data["results"])
-        gen_times.append(data["gen_time"])
 
     # ---------------- scoring + CSV ----------------
     fieldnames = [
@@ -536,11 +416,12 @@ def main():
     failed_extractions = 0
     total_generation_tokens = 0
 
-    by_level = defaultdict(lambda: {"n": 0, "pass1": 0, "passk": 0})
+    by_level = defaultdict(lambda: [0, 0, 0])     # level   -> [total, pass1, passk]
+    by_subject = defaultdict(lambda: [0, 0, 0])   # subject -> [total, pass1, passk]
 
     print()
     print("=" * 60)
-    print("FINAL RESULTS (in original problem order)")
+    print("FINAL RESULTS (in original question order)")
     print("=" * 60)
 
     with open(CSV_FILENAME, mode="w", newline="", encoding="utf-8") as csv_file:
@@ -553,32 +434,35 @@ def main():
 
             actual_answer = item["answer"]
             actual_solution = item["solution"]
-            level = item["level"]
 
             res = all_results[idx]
             attempt_texts = res["texts"]
             attempt_answers = [extract_model_answer(t) for t in attempt_texts]
             total_generation_tokens += sum(res["token_counts"])
 
-            # First correct attempt (mimics a retry loop)
             first_correct = None
             for a_idx, ans in enumerate(attempt_answers):
-                if is_equiv(ans, actual_answer):
+                if answers_match(ans, actual_answer):
                     first_correct = a_idx
                     break
 
             is_correct = first_correct is not None
 
-            by_level[level]["n"] += 1
+            level_key = f"Level {item['level']}"
+            subject_key = item["subject"]
+            by_level[level_key][0] += 1
+            by_subject[subject_key][0] += 1
 
             if is_correct:
                 attempts_used = first_correct + 1
                 shown_idx = first_correct
                 correct_pass_k += 1
-                by_level[level]["passk"] += 1
+                by_level[level_key][2] += 1
+                by_subject[subject_key][2] += 1
                 if first_correct == 0:
                     correct_pass1 += 1
-                    by_level[level]["pass1"] += 1
+                    by_level[level_key][1] += 1
+                    by_subject[subject_key][1] += 1
             else:
                 attempts_used = len(attempt_answers)
                 shown_idx = len(attempt_answers) - 1
@@ -594,7 +478,7 @@ def main():
             )
 
             print(
-                f"[{question_number}/{total_predictions}] (L{level}) "
+                f"[{question_number}/{total_predictions}] "
                 f"Real: {actual_answer} | "
                 f"Final: {shown_answer} | "
                 f"Tries: {reported_answers} | "
@@ -604,8 +488,8 @@ def main():
             writer.writerow({
                 "question_number": question_number,
                 "unique_id": item.get("unique_id", ""),
-                "subject": item.get("subject", ""),
-                "level": level,
+                "subject": item["subject"],
+                "level": item["level"],
                 "question": item["problem"],
                 "actual_answer": actual_answer,
                 "actual_solution": actual_solution,
@@ -625,31 +509,39 @@ def main():
 
     print()
     print("=" * 60)
-    print(f"{MODEL_TAG.upper()} MODEL EVALUATION SUMMARY (MATH-500, fast HF)")
+    print(f"{MODEL_TAG.upper()} MODEL EVALUATION SUMMARY (MATH-500, vLLM)")
     print("=" * 60)
     print(f"Model (base)             : {base_model_id}")
     print(f"Adapter                  : {adapter_line}")
-    print(f"Dataset                  : {DATASET_ID} (seed={SEED}, n={SAMPLE_SIZE})")
+    print(f"Dataset                  : {DATASET_ID} (seed={SEED}, n={sample_size})")
     print(f"Total Evaluated          : {total_predictions}")
-    print(f"GPUs used                : {num_workers}")
     print(f"First-Attempt (Pass@1)   : {correct_pass1} ({pass1_acc:.2f}%)")
     print(f"Any-of-{MAX_ATTEMPTS} (Pass@{MAX_ATTEMPTS})        : {correct_pass_k} ({passk_acc:.2f}%)")
     print(f"Failed Extractions       : {failed_extractions}")
     print(f"Total Time (incl. load)  : {elapsed_time / 60:.2f} minutes")
-    print(f"Generation Time (max GPU): {max(gen_times) / 60:.2f} minutes")
+    print(f"Engine Load Time         : {load_time / 60:.2f} minutes")
+    print(f"Generation Time          : {gen_time / 60:.2f} minutes")
     print(f"Questions / Second       : {questions_per_second:.4f}")
     print(f"Generated Tokens         : {total_generation_tokens:,}")
-    if max(gen_times) > 0:
-        print(f"Generated Tokens / Sec   : {total_generation_tokens / max(gen_times):.2f}")
-    print("-" * 60)
-    print("Accuracy by difficulty level:")
-    for lvl in sorted(by_level):
-        d = by_level[lvl]
-        print(
-            f"  Level {lvl}: n={d['n']:>3} | "
-            f"Pass@1 {d['pass1'] / d['n'] * 100:5.1f}% | "
-            f"Pass@{MAX_ATTEMPTS} {d['passk'] / d['n'] * 100:5.1f}%"
-        )
-    print("-" * 60)
+    if gen_time > 0:
+        print(f"Generated Tokens / Sec   : {total_generation_tokens / gen_time:.2f}")
     print(f"Saved Results            : {CSV_FILENAME}")
+
+    def print_breakdown(title, table):
+        print("-" * 60)
+        print(title)
+        for key in sorted(table):
+            total, p1, pk = table[key]
+            print(
+                f"  {key:<28} n={total:<4} "
+                f"Pass@1 {p1 / total * 100:5.1f}% | "
+                f"Pass@{MAX_ATTEMPTS} {pk / total * 100:5.1f}%"
+            )
+
+    print_breakdown("By difficulty level:", by_level)
+    print_breakdown("By subject:", by_subject)
     print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
